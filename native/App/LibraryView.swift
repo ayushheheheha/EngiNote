@@ -117,15 +117,21 @@ struct LibraryView: View {
     // MARK: sidebar
 
     private var sidebar: some View {
+        // Each row is a link carrying its place's name: that is what a tap selects.
         List(selection: $selection) {
-            Label("All notebooks", systemImage: "books.vertical").tag("all" as String?)
-            Label("Recordings", systemImage: "video").tag("recordings" as String?)
-            Label("Recently Deleted", systemImage: "trash").tag("bin" as String?)
-                .badge(store.binned.count)
+            NavigationLink(value: "all") { Label("All notebooks", systemImage: "books.vertical") }
+            NavigationLink(value: "recordings") { Label("Recordings", systemImage: "video") }
+            // (the count is part of the row: .badge on the link took the row's value away, and a tap selected nothing)
+            NavigationLink(value: "bin") {
+                HStack {
+                    Label("Recently Deleted", systemImage: "trash")
+                    Spacer()
+                    if !store.binned.isEmpty { Text("\(store.binned.count)").foregroundStyle(.secondary).monospacedDigit() }
+                }
+            }
             Section("Folders") {
                 ForEach(store.folders) { f in
-                    Label(f.name, systemImage: "folder")
-                        .tag(f.id as String?)
+                    NavigationLink(value: f.id) { Label(f.name, systemImage: "folder") }
                         .contextMenu {
                             Button { renameText = f.name; renameTarget = Rename(id: f.id, isFolder: true) } label: { Label("Rename", systemImage: "pencil") }
                             Button(role: .destructive) { deleteFolder = f } label: { Label("Delete", systemImage: "trash") }

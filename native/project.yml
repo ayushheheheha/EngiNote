@@ -12,7 +12,8 @@ targets:
   EngiNoteNative:
     type: application
     platform: iOS
-    scheme: {}
+    scheme:
+      testTargets: [EngiNoteNativeUITests]
     sources:
       - path: App
       # the web-based app's own recorder, camera bubble, browser, video editor and Studio: the same files, not copies
@@ -74,3 +75,18 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [public.json]
+
+  # Taps through the app in a simulator (.github/workflows/native-sim.yml). Not part of the app that is released.
+  EngiNoteNativeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.engikode.enginote.native.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: EngiNoteNative
+    dependencies:
+      - target: EngiNoteNative
