@@ -64,12 +64,21 @@ async function withStore(mode, run, name = 'docs') {
 }
 
 // The one store holds the notes and, marked type: 'folder', the folders (see the library section).
-// ponytail: all() loads every note's full html just to list names; add a metadata store if libraries get big.
+// Reading all of it takes half a second with a hundred notes on the iPad, and the page stands still meanwhile,
+// so it is read once and kept in step with what is written here (nothing else writes it). get() reads storage.
+// ponytail: every note's full html stays in memory (the library's cards held it already); a store of names alone if that gets too much.
+let listed = null; // a promise of id -> record
+const listing = () => listed ??= withStore('readonly', s => s.getAll())
+  .then(records => new Map(records.map(r => [r.id, r])))
+  .catch(error => { listed = null; throw error; });
 const db = {
-  all: () => withStore('readonly', s => s.getAll()),
+  all: async () => [...(await listing()).values()],
   get: id => withStore('readonly', s => s.get(id)),
-  put: doc => withStore('readwrite', s => s.put(doc)),
-  del: id => withStore('readwrite', s => s.delete(id)),
+  put: doc => {
+    const copy = { ...doc }; // as it is now
+    return withStore('readwrite', s => s.put(doc)).then(async result => { (await listed?.catch(() => null))?.set(copy.id, copy); return result; });
+  },
+  del: id => withStore('readwrite', s => s.delete(id)).then(async result => { (await listed?.catch(() => null))?.delete(id); return result; }),
 };
 // The page pictures of PDF notes (pics.js), drawn from the PDF kept with the note when a page is first looked at.
 const pics = createPics((mode, run) => withStore(mode, run, 'pics'), () => ink.busy());
@@ -2029,7 +2038,7 @@ let endLeave = null; // while a note is on its way back to the library: ends tha
 async function closeDoc(keep = true) {
   endLeave?.();
   nameInput.blur();
-  await settle();
+  const saved = flush(); // the note is taken as it stands: nothing waits between this and letting it go, so nothing can be written and lost
   remember();
   if (!keep && openTabs.list().length <= 1) openTabs.clear(); else openTabs.activate(null);
   lasso.clear();
@@ -2050,16 +2059,25 @@ async function closeDoc(keep = true) {
     showPages();
   };
   endLeave = put;
-  await showLibrary(); // its first step shows the library at once
+  keepSession();
+  document.body.classList.remove('editing'); // the library as it was left, under the note
+  // Brought up to date once the note is in its card (a card that has moved up then glides there). Not if another note is on its way.
+  const redraw = async () => { await saved; if (!current && !opening) await showLibrary(); };
+  const find = () => id && grid.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
   if (!shrink) {
     put();
     if (!calm) enter(library, { from: 'scale(1.03)' });
-  } else if (!over) {
-    const card = id && grid.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
-    card?.scrollIntoView({ block: 'nearest' });
-    endLeave = zoomOut(editor, card?.querySelector('.card-thumb').getBoundingClientRect(), library, put).finish;
+    return redraw();
   }
-  keepSession();
+  if (!find()) await redraw(); // never drawn (the app opened on this note), or a new one: there is no card to go to yet
+  if (!over) {
+    const card = find();
+    card?.scrollIntoView({ block: 'nearest' });
+    const way = zoomOut(editor, card?.querySelector('.card-thumb').getBoundingClientRect(), library, put);
+    endLeave = way.finish;
+    await way.finished;
+  }
+  await redraw();
 }
 $('back-btn').onclick = () => closeDoc();
 
