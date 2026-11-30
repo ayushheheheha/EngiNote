@@ -756,14 +756,19 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         c.scaleBy(x: rect.width / max(size.width, 1), y: -rect.height / max(size.height, 1))
         p.draw(with: .cropBox, to: c)
         c.restoreGState()
-        for it in overlays[p]?.items ?? items[p] ?? [] { it.draw(k: rect.width / CGFloat(Paper.width), folder: folder) }
+        // text, pictures and ink are on the page's own layer, which is turned as the page is
+        let base = p.inkSize
+        c.saveGState()
+        defer { c.restoreGState() }
+        c.translateBy(x: rect.minX, y: rect.minY)
+        c.scaleBy(x: rect.width / max(size.width, 1), y: rect.height / max(size.height, 1))
+        c.concatenate(p.inkTransform)
+        for it in overlays[p]?.items ?? items[p] ?? [] { it.draw(k: base.width / CGFloat(Paper.width), folder: folder) }
         if let d = drawing(for: p), !d.strokes.isEmpty {
-            // the ink is in the page's points; only the part that has ink is made into a picture
-            let area = d.bounds.insetBy(dx: -4, dy: -4).intersection(CGRect(origin: .zero, size: size))
+            // only the part that has ink is made into a picture
+            let area = d.bounds.insetBy(dx: -4, dy: -4).intersection(CGRect(origin: .zero, size: base))
             guard !area.isNull, area.width >= 1, area.height >= 1 else { return }
-            let f = rect.width / max(size.width, 1)
-            EditorModel.image(of: d, from: area, scale: inkScale)
-                .draw(in: CGRect(x: rect.minX + area.minX * f, y: rect.minY + area.minY * f, width: area.width * f, height: area.height * f))
+            EditorModel.image(of: d, from: area, scale: inkScale).draw(in: area)
         }
     }
 

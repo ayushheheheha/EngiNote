@@ -29,12 +29,14 @@ enum ThumbRender {
            let drawing = try? PKDrawing(data: first) {
             // as it is on paper, whatever the app's theme
             UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                ink = drawing.image(from: CGRect(origin: .zero, size: box), scale: 2 * size.width / box.width)
+                ink = drawing.image(from: CGRect(origin: .zero, size: page.inkSize), scale: 2 * size.width / box.width)
             }
         }
-        return UIGraphicsImageRenderer(size: size).image { _ in
+        return UIGraphicsImageRenderer(size: size).image { ctx in
             base.draw(in: CGRect(origin: .zero, size: size))
-            ink?.draw(in: CGRect(origin: .zero, size: size))
+            ctx.cgContext.scaleBy(x: size.width / box.width, y: size.width / box.width)
+            ctx.cgContext.concatenate(page.inkTransform)
+            ink?.draw(in: CGRect(origin: .zero, size: page.inkSize))
         }
     }
 }

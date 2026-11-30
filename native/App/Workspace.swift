@@ -202,18 +202,24 @@ private struct NoteScreen: View {
             if tabsOn, !chrome.wide, !chrome.toolsOff, !work.open.isEmpty {
                 TabStrip(work: work).padding(.horizontal, 10).padding(.top, chrome.full ? top + 8 : 0)
             }
+            // under the tabs: the words being looked for; else (upright) the zoom, and the pen's sizes and colours
+            if chrome.search {
+                FindBar(model: model) { chrome.search = false; model.endSearch() }
+                    .padding(.top, chrome.toolsOff || chrome.full ? top + 8 : 0)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            } else if !chrome.wide, !chrome.toolsOff, !chrome.full, !chrome.browser, quickBar || narrow {
+                HStack(spacing: 8) {
+                    if narrow { ZoomStrip(model: model).scaleEffect(0.8).frame(width: 210, height: 44) }
+                    Spacer(minLength: 0)
+                    if quickBar { QuickBar(model: model) }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
             ZStack {
                 PDFHost(model: model).id(model.id).transition(.opacity)
                 if chrome.browser { BrowserHost { chrome.browser = false }.transition(.move(edge: .bottom).combined(with: .opacity)) }
-                if quickBar, !chrome.wide, !chrome.toolsOff, !chrome.search, !chrome.browser {
-                    QuickBar(model: model).frame(maxHeight: .infinity, alignment: .top).padding(.top, narrow ? 50 : 2)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-                if chrome.search {
-                    FindBar(model: model) { chrome.search = false; model.endSearch() }
-                        .frame(maxHeight: .infinity, alignment: .top).padding(.top, 2)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
                 if chrome.pages {
                     PagesPanel(model: model).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .transition(.move(edge: .leading).combined(with: .opacity))
@@ -238,10 +244,6 @@ private struct NoteScreen: View {
                 if model.hasSelection {
                     LassoBar(model: model).padding(.bottom, 84).frame(maxHeight: .infinity, alignment: .bottom)
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
-                }
-                if narrow, !chrome.full, !chrome.toolsOff {
-                    ZoomStrip(model: model).scaleEffect(0.8, anchor: .topLeading).padding(.leading, 10).padding(.top, 2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 if chrome.calc { CalcPane(open: $chrome.calc) }
                 // the small arrow that puts the tools away, and brings them back

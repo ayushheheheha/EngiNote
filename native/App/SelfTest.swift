@@ -102,7 +102,15 @@ private final class Checks {
 
     func run() async {
         guard let store = work.store else { return check(false, "a store") }
-        guard let info = store.importPDF(at: testPDF(), folder: nil) else { return check(false, "import a PDF") }
+        // by default, turned pages are drawn upright as the file comes in
+        if let up = store.importPDF(at: testPDF(), folder: nil), let doc = PDFDocument(url: store.pdfURL(up.id)), let second = doc.page(at: 1) {
+            check(second.rotation == 0 && second.shownSize.width > second.shownSize.height && doc.pageCount == 30, "import: turned pages come in upright", "\(second.rotation) \(second.shownSize)")
+            let shot = second.thumbnail(of: CGSize(width: 842, height: 595), for: .cropBox), corner = colour(shot, CGPoint(x: 842 - 100, y: 100))
+            check(corner.r > 180 && corner.g < 120, "and look as they did", "\(corner)")
+            check(doc.findString("Page 2 of", withOptions: []).count == 1, "and keep their text")
+            store.delete(up.id)
+        } else { check(false, "import with turned pages") }
+        guard let info = store.importPDF(at: testPDF(), folder: nil, keepTurns: true) else { return check(false, "import a PDF") }
         check(info.imported == true, "import a PDF")
         work.show(info)
         await pause(2.5)
@@ -161,8 +169,15 @@ private final class Checks {
         for index in [1, 2] {
             model.go(to: index); await pause(1)
             guard let page = model.document.page(at: index), let o = model.overlays[page] else { check(false, "an overlay on page \(index + 1)"); continue }
-            let want = page.shownSize
-            check(abs(o.bounds.width - want.width) < 2 && abs(o.bounds.height - want.height) < 2, "page \(index + 1): ink lies on the page as shown", "overlay \(o.bounds.size) page \(want)")
+            let want = page.inkSize
+            check(abs(o.bounds.width - want.width) < 2 && abs(o.bounds.height - want.height) < 2, "page \(index + 1): the ink layer is the page's", "overlay \(o.bounds.size) page \(want)")
+            // where the screen shows a point of that layer is where pictures of the page draw it
+            let u = CGPoint(x: want.width * 0.2, y: want.height * 0.1)
+            let on = o.convert(u, to: model.view), all = o.convert(o.bounds, to: model.view)
+            let seen = CGPoint(x: (on.x - all.minX) / all.width, y: (on.y - all.minY) / all.height)
+            let drawn = u.applying(page.inkTransform), size = page.shownSize
+            check(abs(seen.x - drawn.x / size.width) < 0.02 && abs(seen.y - drawn.y / size.height) < 0.02,
+                  "page \(index + 1): pictures put ink where the screen does", "screen \(seen) picture \(drawn.x / size.width), \(drawn.y / size.height)")
             model.tool = .pen(black.id); await pause(0.2)
             model.test(stroke: wave(o, black, y: 250), on: o); await pause()
         }
@@ -170,6 +185,13 @@ private final class Checks {
             // turned a quarter right, the square goes to the top right corner
             let corner = colour(turned, CGPoint(x: 842 - 100, y: 100))
             check(corner.r > 180 && corner.g < 120, "a turned page is drawn turned", "\(corner)")
+        }
+
+        for index in [1, 2] {   // the wave drawn at (100, 250) of each is there in its picture
+            guard let page = model.document.page(at: index), let shot = model.thumbnail(index, width: page.shownSize.width) else { check(false, "a picture of page \(index + 1)"); continue }
+            let k = page.inkSize.width / 900
+            let at = CGPoint(x: 100 * k, y: 250 * k).applying(page.inkTransform), ink = colour(shot, at)
+            check(ink.r < 90 && ink.g < 90 && ink.b < 90, "page \(index + 1): its ink is in its picture", "\(ink) at \(at)")
         }
 
         // a long PDF does not keep every page it showed

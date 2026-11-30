@@ -62,6 +62,7 @@ enum BackupImport {
         let source = (d["pdfFile"] as? String).flatMap(dataURL).flatMap { PDFDocument(data: $0) }
         let out = PDFDocument()
         var tops: [Double] = [], scales: [Double] = []
+        var turns: [CGAffineTransform] = []
         var top = 0.0
         var imported = false
         for (i, pg) in pages.enumerated() {
@@ -84,9 +85,10 @@ enum BackupImport {
             out.insert(page, at: i)
             tops.append(top)
             scales.append(page.shownSize.width / Paper.width)
+            turns.append(page.inkTransform.inverted())   // the web app's places are on the page as shown
             top += h
         }
-        let drawings = inkData(d, tops: tops, scales: scales)
+        let drawings = inkData(d, tops: tops, scales: scales, turns: turns)
         let ms = (d["updatedAt"] as? Double) ?? Date().timeIntervalSince1970 * 1000
         let folder = (d["folder"] as? String).flatMap { store.hasFolder($0) ? $0 : nil }
         guard let info = store.add(id: id, name: name, paper: p, folderID: folder, updatedAt: Date(timeIntervalSince1970: ms / 1000),
@@ -118,12 +120,15 @@ enum BackupImport {
     }
 
     /// The note's strokes, each put on the page it starts on, as one PencilKit drawing per page.
-    private static func inkData(_ d: [String: Any], tops: [Double], scales: [Double]) -> [Data] {
+    private static func inkData(_ d: [String: Any], tops: [Double], scales: [Double], turns: [CGAffineTransform]) -> [Data] {
         var perPage = [[PKStroke]](repeating: [], count: tops.count)
         for s in (d["strokes"] as? [[String: Any]]) ?? [] {
             guard let pts = s["points"] as? [[Double]], let y0 = pts.first, y0.count >= 2 else { continue }
             let idx = min(tops.lastIndex { $0 <= y0[1] } ?? 0, tops.count - 1)
-            if let stroke = makeStroke(s, points: pts, top: tops[idx], scale: scales[idx]) { perPage[idx].append(stroke) }
+            if var stroke = makeStroke(s, points: pts, top: tops[idx], scale: scales[idx]) {
+                stroke.transform = turns[idx]
+                perPage[idx].append(stroke)
+            }
         }
         return perPage.map { $0.isEmpty ? Data() : PKDrawing(strokes: $0).dataRepresentation() }
     }

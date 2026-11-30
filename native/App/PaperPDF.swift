@@ -101,4 +101,19 @@ extension PDFPage {
         let b = bounds(for: .cropBox).size
         return rotation % 180 == 0 ? b : CGSize(width: b.height, height: b.width)
     }
+
+    /// The size of the layer the ink and items are on (PageOverlay): the PDF view lays it out as the page is
+    /// *before* it is turned, and turns it with the page.
+    var inkSize: CGSize { bounds(for: .cropBox).size }
+
+    /// From that layer to the page as shown (both with y downwards).
+    var inkTransform: CGAffineTransform {
+        let s = inkSize
+        switch ((rotation % 360) + 360) % 360 {
+        case 90: return CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: s.height, ty: 0)
+        case 180: return CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: s.width, ty: s.height)
+        case 270: return CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: s.width)
+        default: return .identity
+        }
+    }
 }
