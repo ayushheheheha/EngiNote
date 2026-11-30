@@ -122,7 +122,7 @@ body {
 button { font: inherit; color: inherit; cursor: pointer; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Everything pressable gives a little under the finger. */
-button, .card { transition: transform .16s cubic-bezier(.3, .7, .3, 1.4), background-color .16s, color .16s, box-shadow .2s; }
+button, .card { transition: transform .16s cubic-bezier(.3, .7, .3, 1.4), background-color .2s, color .2s, box-shadow .2s, opacity .2s; }
 button:active:not(:disabled) { transform: scale(.94); }
 @media (prefers-reduced-motion: reduce) {
   button, .card, .pen svg { transition: none; }
@@ -143,6 +143,15 @@ button:active:not(:disabled) { transform: scale(.94); }
 #editor { display: none; }
 body.editing #editor { display: flex; }
 body.editing #library { display: none; }
+/* Between the two (app.js, swapTo and closeDoc). Opening: the library stays up under the editor, which is
+   laid out but not shown until the note in it is there to be seen. Closing: the editor stays on top while
+   it shrinks into the note's card. Neither screen takes touches while it is the one going. */
+body.editing.opening #library { display: flex; position: fixed; inset: 0; z-index: 0; pointer-events: none; }
+body.opening #editor { z-index: 1; }
+body.preparing #editor, body.preparing #rec-bar { opacity: 0; pointer-events: none; }
+body.closing #editor { display: flex; position: fixed; inset: 0; z-index: 30; pointer-events: none; }
+/* The sidebar on its way out (app.js, setSide). */
+body.side-hidden.side-leaving #side { display: flex; position: fixed; inset: 0 auto 0 0; z-index: 20; }
 
 /* ---------- Shared buttons ---------- */
 
@@ -381,6 +390,10 @@ body.in-videos .lib-tabs { visibility: hidden; }
 }
 .card-thumb .icon { width: 40px; height: 40px; stroke-width: 1.2; }
 .card-thumb .card-picture { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.card-thumb { transition: transform .24s cubic-bezier(.22, .85, .25, 1); }
+/* A card gives under the finger by its picture alone, and stays held while its note is made ready (app.js). */
+.card-open:active:not(:disabled) { transform: none; }
+.card-open:active .card-thumb, .card.opening .card-thumb { transform: scale(.955); }
 /* The picture of a note, laid over the blank sheet once it has loaded (app.js, fillPreview). The
    frame is the page at its real width, shrunk to the card; the ink is drawn over it to the same scale. */
 .card-preview {
@@ -885,7 +898,8 @@ body.full.tools-off #toolbar .strip:nth-child(2) { display: none; }
 body.full.tools-off #toolbar #tools-toggle .icon { transform: rotate(-90deg); }
 /* ---------- New notebook (notebook.js) ---------- */
 
-/* A sheet of thick glass in the middle of the screen, with the library dimmed behind it. It is
+/* (How it comes and goes: "Coming and going", at the end.)
+   A sheet of thick glass in the middle of the screen, with the library dimmed behind it. It is
    sized from the screen it is in by percentages, not by viewport units (those came out wrong in
    the iPad app), and scrolls within itself if a small window cannot hold it. */
 #notebook, #rename {
@@ -904,12 +918,7 @@ body.full.tools-off #toolbar #tools-toggle .icon { transform: rotate(-90deg); }
   user-select: none;
   -webkit-user-select: none;
 }
-#notebook::backdrop, #rename::backdrop { background: rgb(12 14 20 / .4); }
-/* It is placed by the browser, in the middle, with no transform of its own: so it can grow into place with one. */
-#notebook[open], #rename[open] { animation: nb-in .24s cubic-bezier(.3, 1.25, .5, 1); }
-@keyframes nb-in {
-  from { opacity: 0; transform: scale(.95); }
-}
+#notebook[open]::backdrop, #rename[open]::backdrop { background: rgb(12 14 20 / .4); }
 #rename { width: min(460px, calc(100% - 32px)); }
 #rn-name { width: 100%; height: 46px; padding: 0 16px; border: 0; border-radius: 14px; background: var(--fill); color: inherit; font: inherit; font-size: 16px; /* under 16px iOS zooms the page on focus */ user-select: text; -webkit-user-select: text; }
 #rn-where { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 14px; color: var(--muted); }
@@ -963,9 +972,7 @@ body.full.tools-off #toolbar #tools-toggle .icon { transform: rotate(-90deg); }
   .nb-body { grid-template-columns: minmax(0, 1fr); }
   .nb-picture { height: 190px; }
 }
-@media (prefers-reduced-motion: reduce) {
-  #notebook[open], #rename[open] { animation: none; }
-}
+
 
 /* ---------- Add space (space.js) ---------- */
 
@@ -1156,9 +1163,7 @@ body.recording #rec-count-btn,
   backdrop-filter: var(--blur);
   box-shadow: var(--rim), var(--float);
   pointer-events: auto;
-  animation: pc-in .32s cubic-bezier(.3, 1.3, .5, 1) both;
 }
-@keyframes pc-in { from { opacity: 0; transform: scale(.92); } }
 .pc-card h3 { margin: 0 0 8px; font-size: 18px; }
 .pc-row { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 15px; }
 .pc-row span { flex: 1; color: var(--muted); }
@@ -1168,7 +1173,7 @@ body.recording #rec-count-btn,
 #pc-waves[hidden] { display: none; }
 .pc-buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
 .pc-buttons .btn-secondary { background: var(--fill); -webkit-backdrop-filter: none; backdrop-filter: none; }
-@media (prefers-reduced-motion: reduce) { .pc-card { animation: none; } }
+
 
 /* ---------- Toast ---------- */
 
@@ -1499,3 +1504,58 @@ body.selecting .card.video .card-more { display: none; }
 body.selecting .card.video .card-thumb::after { content: ''; position: absolute; top: 8px; left: 8px; box-sizing: border-box; width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; background: rgb(0 0 0 / .25); box-shadow: 0 1px 4px rgb(0 0 0 / .35); pointer-events: none; }
 .card.video.picked .card-thumb { box-shadow: inset 0 0 0 3px var(--accent); }
 body.selecting .card.video.picked .card-thumb::after { border-color: var(--accent); background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 12.5l4 4 8-9'/%3E%3C/svg%3E") center / 18px no-repeat; }
+
+/* ---------- Coming and going ---------- */
+
+/* Nothing blinks on or off the screen: panels slide or grow into place and leave the way they came.
+   (Menus, the pen's settings and messages do the same: see "Panes that come and go" near the top.)
+   The way out needs `display` to be eased (iPadOS 18); before that a thing leaves at once, as it did.
+   Placed with left, top or the layout, so their `transform` is free to move them with. */
+#pages-panel { transition: opacity .2s, transform .36s cubic-bezier(.22, .85, .25, 1), display .36s allow-discrete; }
+#pages-panel[hidden] { opacity: 0; transform: translateX(-20px); pointer-events: none; }
+#page-menu, #lasso-bar, #paste-pill, #vid-bar { transition: opacity .16s, transform .28s cubic-bezier(.3, 1.3, .5, 1), display .22s allow-discrete; }
+#page-menu[hidden], #lasso-bar[hidden], #paste-pill[hidden] { opacity: 0; transform: scale(.9); pointer-events: none; }
+#vid-bar[hidden] { opacity: 0; transform: translateY(18px); pointer-events: none; }
+#precheck { transition: opacity .2s, display .24s allow-discrete; }
+#precheck .pc-card { transition: transform .32s cubic-bezier(.3, 1.3, .5, 1); }
+#precheck[hidden] { opacity: 0; }
+#precheck[hidden] .pc-card { transform: scale(.93); pointer-events: none; }
+.card-actions { opacity: 0; transform: translateY(8px) scale(.94); transition: opacity .16s, transform .28s cubic-bezier(.3, 1.3, .5, 1), display .22s allow-discrete; }
+.card.acting .card-actions { opacity: 1; transform: none; }
+/* A dialog that has been closed is no longer on the browser's top layer: it is held where it was while it fades. */
+#notebook, #rename {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  height: -webkit-fit-content;
+  height: fit-content;
+  margin: auto;
+  opacity: 0;
+  transform: scale(.95);
+  transition: opacity .2s, transform .34s cubic-bezier(.3, 1.25, .5, 1), display .24s allow-discrete, overlay .24s allow-discrete;
+}
+#notebook[open], #rename[open] { opacity: 1; transform: none; }
+#notebook:not([open]), #rename:not([open]) { pointer-events: none; }
+#notebook::backdrop, #rename::backdrop { transition: background-color .28s, display .28s allow-discrete, overlay .28s allow-discrete; }
+@starting-style {
+  #pages-panel:not([hidden]) { opacity: 0; transform: translateX(-20px); }
+  #page-menu:not([hidden]), #lasso-bar:not([hidden]), #paste-pill:not([hidden]) { opacity: 0; transform: scale(.9); }
+  #vid-bar:not([hidden]) { opacity: 0; transform: translateY(18px); }
+  #precheck:not([hidden]) { opacity: 0; }
+  #precheck:not([hidden]) .pc-card { transform: scale(.92); }
+  .card.acting .card-actions { opacity: 0; transform: translateY(8px) scale(.94); }
+  #notebook[open], #rename[open] { opacity: 0; transform: scale(.94); }
+  #notebook[open]::backdrop, #rename[open]::backdrop { background: transparent; }
+  #auto-erase:not([hidden]), #pages-btn:not([hidden]) { opacity: 0; transform: scale(.6); }
+}
+/* Words and pictures that appear. */
+#empty:not([hidden]), .thumb-paper { animation: fade-in .26s ease-out; }
+@keyframes fade-in { from { opacity: 0; } }
+/* Rows and tabs give under the finger less than a button does: they are wide. */
+.side-item:active:not(:disabled), .note-tab-open:active:not(:disabled) { transform: scale(.975); }
+.note-tab { transition: background-color .22s, color .22s; }
+@media (prefers-reduced-motion: reduce) {
+  #pages-panel, #page-menu, #lasso-bar, #paste-pill, #vid-bar, #precheck, #precheck .pc-card, .card-actions, .card-thumb, .note-tab,
+  #notebook, #rename, #notebook::backdrop, #rename::backdrop { transition: none; }
+  #empty:not([hidden]), .thumb-paper { animation: none; }
+}

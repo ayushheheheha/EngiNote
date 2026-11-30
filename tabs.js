@@ -2,6 +2,7 @@
 // and draws it; app.js does the opening and the saving (openDoc, closeDoc), and keeps on each tab what
 // is needed to come back to it: where the note was scrolled to, how far it was zoomed, its undo steps.
 // Plain ES module.
+import { arrange } from './motion.js';
 
 export const MAX_TABS = 5; // each open note is a whole page picture to hold and to draw again on a switch
 const LONG_PRESS = 600;    // ms: a tab held this long closes all the others
@@ -17,31 +18,38 @@ export function createTabs({ list, onOpen, onClose, onCloseOthers }) {
   const tabs = []; // { id, name, kind, view?, history?, stamp? }: the last three are app.js's
   let active = null, recording = null;
 
+  function make(tab) {
+    const el = document.createElement('div');
+    el.className = 'note-tab';
+    el.dataset.id = tab.id;
+    el.setAttribute('role', 'tab');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'note-tab-open';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'note-tab-x';
+    close.title = 'Close this tab';
+    close.innerHTML = CLOSE;
+    el.append(open, close);
+    return el;
+  }
+
+  // A tab keeps its element from one drawing to the next, so that its highlight fades and it glides when another goes.
   function render() {
-    list.replaceChildren(...tabs.map(tab => {
-      const el = document.createElement('div');
-      el.className = 'note-tab';
-      el.dataset.id = tab.id;
-      el.setAttribute('role', 'tab');
+    const had = new Map([...list.children].map(el => [el.dataset.id, el]));
+    arrange(list, tabs.map(tab => {
+      const el = had.get(tab.id) ?? make(tab), [open, close] = el.children;
       el.setAttribute('aria-selected', tab === active);
       el.classList.toggle('on', tab === active);
-      const open = document.createElement('button');
-      open.type = 'button';
-      open.className = 'note-tab-open';
       open.innerHTML = ICONS[tab.kind] ?? ICONS.file;
       if (tab.id === recording) open.insertAdjacentHTML('beforeend', '<i class="note-tab-rec" title="Recording"></i>');
       const name = document.createElement('span');
-      name.textContent = tab.name; // a name is whatever was typed: never markup
+      name.textContent = tab.name ?? ''; // a name is whatever was typed: never markup
       open.append(name);
-      const close = document.createElement('button');
-      close.type = 'button';
-      close.className = 'note-tab-x';
-      close.title = 'Close this tab';
       close.setAttribute('aria-label', `Close ${tab.name}`);
-      close.innerHTML = CLOSE;
-      el.append(open, close);
       return el;
-    }));
+    }), list.offsetParent !== null);
   }
 
   const tabOf = e => { const el = e.target.closest('.note-tab'); return el && tabs.find(t => t.id === el.dataset.id); };

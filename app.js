@@ -12,7 +12,7 @@ import { createCalc } from './calc.js';
 import { createBrowser } from './browser.js';
 import { createTabs, MAX_TABS } from './tabs.js';
 import { inBand } from './fitband.js';
-import { zoomIn, settleIn } from './motion.js';
+import { moves, zoomIn, zoomOut, enter, leave, flip, arrange, stretched, unstretched, coast, softZoom, SOFT } from './motion.js';
 import { createItems, cleanItems, readImage, itemHtml, TEXT_SIZES } from './items.js';
 
 const PAGE_WIDTH = 900;  // fixed layout width (CSS px) so imported pages never reflow under the ink
@@ -99,8 +99,10 @@ const plural = (n, word) => (n ? `${n} ${word}${n === 1 ? '' : 's'}` : 'Empty');
 let tab = 'all'; // which notes the tabs show: all of them, the notebooks made here, or what was imported
 
 async function showLibrary() {
+  // Cards glide to their new places and new ones arrive only where that can be watched: not while a note is still over the library.
+  const watched = !document.body.matches('.editing, .closing, .recording');
   document.body.classList.remove('editing');
-  previews.disconnect(); // the cards are about to be made afresh
+  closeActions();
   document.body.classList.toggle('in-videos', inVideos);
   document.body.classList.toggle('in-bin', inVideos && videoView === 'bin');
   let all;
@@ -115,8 +117,8 @@ async function showLibrary() {
   const notes = all.filter(d => d.type !== 'folder').sort(sortBy.value === 'name' ? byName : (a, b) => b.updatedAt - a.updatedAt);
   const home = note => (folders.some(f => f.id === note.folder) ? note.folder : null); // null: the main library
   if (folder) folder = folders.find(f => f.id === folder.id) || null; // fresh copy; null if it was deleted
-  drawSide(folders, notes, home);
-  if (inVideos) return showVideos();
+  drawSide(folders, notes, home, watched);
+  if (inVideos) return showVideos(watched);
   vidBar.hidden = true; // the recordings' bar is for the recordings only
   document.body.classList.remove('selecting');
   // A search shows the notes with the typed words in their name and nothing else: no import tile.
@@ -130,7 +132,10 @@ async function showLibrary() {
   document.body.classList.toggle('in-folder', !!folder);
   folderName.value = folder ? folder.name : query ? 'Search' : 'Unfiled';
   folderName.readOnly = !folder;
-  grid.replaceChildren(...(query ? [] : [importTile]), ...here.map(note => makeCard(note, folders)));
+  // A note that already has a card keeps it (its picture does not blink out and load again).
+  const had = new Map([...grid.querySelectorAll('.card[data-id]')].map(card => [card.dataset.id, card]));
+  arrange(grid, [...(query ? [] : [importTile]), ...here.map(note => makeCard(note, folders, had.get(note.id)))], watched);
+  for (const picture of waiting) if (!picture.isConnected) { previews.unobserve(picture); waiting.delete(picture); }
   empty.textContent = query ? `No notes ${folder ? 'in this folder ' : ''}match "${search.value.trim()}".`
     : tab !== 'all' ? `No ${tab === 'notebook' ? 'notebooks' : 'imported notes'} here.`
     : folder ? 'This folder is empty. Tap Create to start a notebook here, or move notes into it from Unfiled.'
@@ -141,24 +146,29 @@ async function showLibrary() {
 // The sidebar: where the notes are kept, with how many each place holds, and where the library now is.
 const sideAll = $('side-all'), sideVideos = $('side-videos'), sideFolders = $('side-folders');
 const FOLDER_ICON = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-function drawSide(folders, notes, home) {
+function drawSide(folders, notes, home, watched) {
   const count = (item, n) => { item.querySelector('.side-count').textContent = n || ''; };
   count(sideAll, notes.filter(note => !home(note)).length);
   sideAll.classList.toggle('on', !folder && !inVideos);
   sideVideos.hidden = !shellVideos;
   sideVideos.classList.toggle('on', inVideos);
   count(sideVideos, videos.length);
-  sideFolders.replaceChildren(...folders.map(f => {
-    const item = document.createElement('button');
-    item.type = 'button';
-    item.className = 'side-item sub';
+  const had = new Map([...sideFolders.children].map(item => [item.dataset.id, item]));
+  arrange(sideFolders, folders.map(f => {
+    let item = had.get(f.id);
+    if (!item) {
+      item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'side-item sub';
+      item.dataset.id = f.id;
+      item.innerHTML = `${FOLDER_ICON}<span></span><b class="side-count"></b>`;
+    }
     item.classList.toggle('on', !inVideos && folder?.id === f.id);
-    item.innerHTML = `${FOLDER_ICON}<span></span><b class="side-count"></b>`;
     item.querySelector('span').textContent = f.name;
     count(item, notes.filter(note => note.folder === f.id).length);
     item.onclick = () => goTo(f, false);
     return item;
-  }));
+  }), watched);
 }
 // Go to a folder (null: Unfiled), or to the recordings. A narrow screen then puts the sidebar away.
 function goTo(where, videosToo) {
@@ -170,6 +180,7 @@ function goTo(where, videosToo) {
   if (videosToo) askVideos();
   leaveSide();
   showLibrary();
+  enter($('folder-bar'), { from: 'translateX(-12px)' }); // the title changes with the place
 }
 sideAll.onclick = () => goTo(null, false);
 sideVideos.onclick = () => goTo(null, true);
@@ -187,14 +198,25 @@ tabs.onclick = e => {
 // The sidebar stays beside the notes where there is room; where there is not, it comes over them and
 // goes away again after a choice. Either way it can be hidden, and that is remembered.
 const narrow = matchMedia('(max-width: 899px)');
-function setSide(hidden, remember) {
-  document.body.classList.toggle('side-hidden', hidden);
+function setSide(hidden, remember, slide = true) {
   if (remember) try { localStorage.setItem('sideHidden', hidden ? '1' : '0'); } catch { /* lasts for this visit only */ }
+  const body = document.body, side = $('side');
+  if (body.classList.contains('side-hidden') === hidden) return;
+  const change = () => body.classList.toggle('side-hidden', hidden);
+  for (const a of side.getAnimations()) a.cancel();
+  body.classList.remove('side-leaving');
+  if (!slide || !moves() || body.classList.contains('editing')) return change();
+  // The sidebar slides over its edge while what is beside it moves into the room it leaves (or makes).
+  if (hidden) body.classList.add('side-leaving'); // style.css: still there, over the notes, until it is out
+  flip([...document.querySelectorAll('#lib-main .lib-bar, #lib-main .lib-tabs, #grid > *')], change);
+  const out = [{ transform: 'translateX(-100%)' }, { transform: 'none' }];
+  const a = side.animate(hidden ? [out[1], out[0]] : out, { duration: 400, easing: SOFT, fill: 'forwards' });
+  a.finished.then(() => { body.classList.remove('side-leaving'); a.cancel(); }, () => {});
 }
 const leaveSide = () => { if (narrow.matches) setSide(true); };
 let savedSide = null;
 try { savedSide = localStorage.getItem('sideHidden'); } catch { /* storage blocked */ }
-setSide(savedSide === null ? narrow.matches : savedSide === '1');
+setSide(savedSide === null ? narrow.matches : savedSide === '1', false, false);
 $('side-hide').onclick = () => setSide(true, true);
 $('side-show').onclick = () => setSide(false, true);
 $('lib-main').addEventListener('pointerdown', leaveSide);
@@ -253,12 +275,20 @@ const EDIT_ICON = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><cir
 const hms = s => `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(Math.floor(s) % 60).padStart(2, '0')}`;
 const fileSize = bytes => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
-function showVideos() {
+function showVideos(watched = true) {
   const bin = videoView === 'bin', list = bin ? binned : videos;
   document.body.classList.add('in-folder');
   folderName.value = bin ? 'Recently deleted' : 'Recordings';
   folderName.readOnly = true;
-  grid.replaceChildren(...list.map(video => makeVideoCard(video, bin)));
+  // As with the notes: a recording that is as it was keeps its card.
+  const had = new Map([...grid.querySelectorAll('.card.video')].map(card => [card.dataset.name, card]));
+  arrange(grid, list.map(video => {
+    const sig = JSON.stringify([video, bin, bin && new Date().toDateString()]), old = had.get(video.name);
+    if (old?.dataset.sig === sig) { old.classList.toggle('picked', picked.has(video.name)); return old; }
+    const card = makeVideoCard(video, bin);
+    card.dataset.sig = sig;
+    return card;
+  }), watched);
   empty.textContent = bin ? `Nothing here. A recording you delete waits here for ${binDays} days, and can be restored.` : 'No recordings yet. Open a note, turn on 16:9 and tap Record.';
   empty.hidden = list.length > 0;
   drawVideoBar();
@@ -429,10 +459,12 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const THUMB_H = PAGE_WIDTH * 4 / 3; // a card's picture is the top of the note, as tall as a page is wide, three to four
 const PREVIEW_STROKES = 400; // more than can be told apart at this size
 const previewOf = new WeakMap(); // the card's picture frame -> its note
+const waiting = new Set(); // the pictures not yet loaded: a card that is taken away must be let go of
 const previews = new IntersectionObserver(entries => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
     previews.unobserve(entry.target);
+    waiting.delete(entry.target);
     fillPreview(entry.target, previewOf.get(entry.target));
   }
 }, { rootMargin: '300px' });
@@ -451,7 +483,12 @@ function fillPreview(box, doc) {
   frame.setAttribute('scrolling', 'no');
   frame.tabIndex = -1;
   frame.title = '';
-  frame.onload = () => box.classList.add('ready');
+  frame.onload = () => {
+    box.classList.add('ready');
+    setTimeout(() => { // once it has faded in, the picture it replaces goes
+      while (box.previousElementSibling?.classList.contains('card-preview')) box.previousElementSibling.remove();
+    }, 350);
+  };
   previewDoc(doc).then(shown => { frame.srcdoc = noteHtml(shown); }); // the note as it is shown (pages.js): a notebook's pages, a file with its gaps
 
   // The ink: only strokes that begin in the part of the note the card shows, drawn plainly
@@ -489,18 +526,25 @@ new ResizeObserver(() => {
   if (box?.clientWidth) grid.style.setProperty('--thumb-scale', box.clientWidth / PAGE_WIDTH);
 }).observe(grid);
 
-function makeCard(doc, folders) {
-  const card = cardTemplate.content.firstElementChild.cloneNode(true);
-  const open = card.querySelector('.card-open');
+function makeCard(doc, folders, card) { // `card`: the one the note already has, to be brought up to date
   const at = folders.find(f => f.id === doc.folder); // the folder this note is in, if any
+  const sig = JSON.stringify([doc.updatedAt, doc.name, doc.folder, folder?.id, folders.map(f => [f.id, f.name])]);
+  if (card?.dataset.sig === sig) return card;
+  card ??= cardTemplate.content.firstElementChild.cloneNode(true);
+  card.dataset.sig = sig;
+  const open = card.querySelector('.card-open');
   card.dataset.id = doc.id;
   open.title = doc.name;
   open.onclick = () => openDoc(doc.id);
-  const picture = document.createElement('div');
-  picture.className = 'card-preview';
-  previewOf.set(picture, doc);
-  previews.observe(picture);
-  card.querySelector('.card-thumb').append(picture); // over the blank sheet; a tap on it goes through to the card
+  if (card.dataset.at !== String(doc.updatedAt)) { // the note was written on: a new picture, laid over the old one until it is there
+    card.dataset.at = doc.updatedAt;
+    const picture = document.createElement('div');
+    picture.className = 'card-preview';
+    previewOf.set(picture, doc);
+    previews.observe(picture);
+    waiting.add(picture);
+    card.querySelector('.card-thumb').append(picture); // over the blank sheet; a tap on it goes through to the card
+  }
   card.classList.add('pictured');
   wireMore(card);
   card.querySelector('.card-name').textContent = doc.name;
@@ -509,7 +553,14 @@ function makeCard(doc, folders) {
     new Date(doc.updatedAt).toLocaleDateString(undefined, { dateStyle: 'medium' });
   card.querySelector('.card-delete').onclick = async () => {
     if (!confirm(`Delete "${doc.name}"? This cannot be undone.`)) return;
-    await db.del(doc.id).catch(() => notify('Could not delete the note.'));
+    const gone = leave(card);
+    await gone;
+    try {
+      await db.del(doc.id);
+    } catch {
+      gone.undo();
+      return notify('Could not delete the note.');
+    }
     pics.drop(doc.pdf);
     const tab = openTabs.find(doc.id);
     if (tab) openTabs.remove(tab);
@@ -525,9 +576,11 @@ function makeCard(doc, folders) {
   select.options[0].disabled = true;
   select.onchange = async () => {
     const to = select.value; // '' is the main library
+    const gone = !search.value.trim() || folder ? leave(card) : null; // it is going out of sight: seen to go
+    await gone;
     if (to) doc.folder = to;
     else delete doc.folder;
-    await db.put(doc).catch(() => notify('Could not move the note.'));
+    await db.put(doc).catch(() => { gone?.undo(); notify('Could not move the note.'); });
     showLibrary();
   };
   return card;
@@ -865,35 +918,122 @@ function origin() {
   return [box.left + scroller.clientLeft, box.top + scroller.clientTop];
 }
 
-// `at`, brought back within bounds: the sheet may not leave the window (its margin may just show),
-// and it sits centred when it is narrower than the window.
-function within([x, y]) {
+// Where the sheet may rest, [least, most] across and down: it may not leave the window (its margin may
+// just show), and it sits centred when it is narrower than the window.
+function limits() {
   const w = PAGE_WIDTH * zoom, h = pageHeight * zoom, vw = scroller.clientWidth, vh = scroller.clientHeight, top = restTop();
+  const middle = (vw - w) / 2;
   return [
-    w + GUTTER <= vw ? (vw - w) / 2 : Math.min(MARGIN, Math.max(vw - w - MARGIN, x)),
-    h + top + MARGIN <= vh ? top : Math.min(top, Math.max(vh - h - MARGIN, y)),
+    w + GUTTER <= vw ? [middle, middle] : [vw - w - MARGIN, MARGIN],
+    h + top + MARGIN <= vh ? [top, top] : [vh - h - MARGIN, top],
   ];
 }
+// `at`, brought back within those bounds.
+const within = at => limits().map(([low, high], i) => Math.min(high, Math.max(low, at[i])));
 
-// Put the sheet at `at` (kept within bounds). `glide`: slide there instead of jumping (true, or the seconds it takes).
-function place(at = pos, glide = false) {
-  pos = within(at);
+let flung = 0;       // the frame a sheet let go is next moved in (release), 0 when it is not coasting
+let slidingUntil = 0; // performance.now() until which a glide (a CSS transition) is running
+let taken = null;    // while a finger drags: where it has taken the sheet, which past an edge is further than the sheet shows
+let zoomAnim = null; // { to, at, timer } while a zoom is being shown (zoomTo)
+
+// Show the sheet where `pos` is. `glide`: slide there instead of jumping (true, or the seconds it takes).
+function paint(glide = false) {
   // Drawn on whole device pixels, where text is sharpest; `pos` itself keeps the fractions, so
   // slow finger movement still adds up.
-  const snap = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
-  mover.style.transition = glide ? `transform ${glide === true ? 0.2 : glide}s ease-out` : ''; // a number: that many seconds
+  const snap = v => Math.round(v * devicePixelRatio) / devicePixelRatio, secs = glide === true ? 0.34 : glide || 0;
+  mover.style.transition = secs ? `transform ${secs}s ${SOFT}` : '';
+  slidingUntil = secs ? performance.now() + secs * 1000 : 0;
   mover.style.transform = `translate(${snap(pos[0])}px, ${snap(pos[1])}px)`;
-  // The thin bar at the right edge: how far down the note the window is.
+  // The thin bar at the right edge: how far down the note the window is. Past an end it is pressed shorter.
   const top = restTop(), h = pageHeight * zoom + top + MARGIN, vh = scroller.clientHeight, length = Math.max(28, vh * vh / h);
+  const down = (top - pos[1]) / (h - vh), over = Math.max(0, pos[1] - top, vh - h + top - pos[1]);
+  const shown = Math.max(8, length - over);
   bar.hidden = h <= vh;
-  bar.style.height = length + 'px';
-  bar.style.transform = `translateY(${(top - pos[1]) / (h - vh) * (vh - length)}px)`;
+  bar.style.height = shown + 'px';
+  bar.style.transform = `translateY(${Math.min(1, Math.max(0, down)) * (vh - shown)}px)`;
   if (pagesOpen) thumbs.setCurrent(pageAt());
   if (current?.pages && !picsTimer) picsTimer = setTimeout(syncPics, 80); // the pictures of the pages in sight, once the view has settled a moment
 }
 
+// Put the sheet at `at` (kept within bounds). Whatever was moving it stops.
+function place(at, glide = false) {
+  finishZoom();
+  cancelAnimationFrame(flung);
+  flung = 0;
+  taken = null;
+  pos = within(at ?? pos);
+  paint(glide);
+}
+
 // Move the view by a scroll amount: positive goes right / down the note.
 const panBy = (dx, dy) => place([pos[0] - dx, pos[1] - dy]);
+
+// The same under a finger: the sheet may be pulled past its edges, giving less the further it goes.
+function drag(dx, dy) {
+  finishZoom();
+  cancelAnimationFrame(flung);
+  flung = 0;
+  const lim = limits(), size = [scroller.clientWidth, scroller.clientHeight];
+  taken ??= pos.map((p, i) => unstretched(p, lim[i], size[i]));
+  taken = [lim[0][0] === lim[0][1] ? lim[0][0] : taken[0] - dx, taken[1] - dy]; // a sheet narrower than the window does not move sideways at all
+  pos = taken.map((p, i) => stretched(p, lim[i], size[i]));
+  paint();
+}
+
+// The last finger is up. `vel`: how fast it was scrolling (px/ms, as drag takes it), or null. The sheet
+// coasts on, and from past an edge it springs back (motion.js, coast).
+function release(vel) {
+  taken = null;
+  if (zoomAnim) return; // a zoom is bringing the sheet back (the second finger of a pinch lifts after the first): it ends in place
+  const lim = limits();
+  let speed = vel ? [lim[0][0] === lim[0][1] ? 0 : -vel.x, -vel.y] : [0, 0];
+  const outside = pos.some((p, i) => p < lim[i][0] - 0.5 || p > lim[i][1] + 0.5);
+  if (!outside && Math.hypot(...speed) < 0.03) return;
+  let last = 0;
+  const tick = now => {
+    const dt = last ? Math.min(now - last, 100) : 16; // by the clock, even where frames come late
+    last = now;
+    const l = limits(), moved = pos.map((p, i) => coast(p, speed[i], l[i], dt));
+    pos = moved.map(m => m[0]);
+    speed = moved.map(m => m[1]);
+    paint();
+    flung = moved.every(m => m[2]) ? 0 : requestAnimationFrame(tick);
+  };
+  cancelAnimationFrame(flung);
+  flung = requestAnimationFrame(tick);
+}
+
+// Stop whatever is moving the sheet, where it has got to. `pen`: a stylus is landing, which writes on a
+// sheet within its edges; a finger may catch it past one and carry on from there.
+function halt(pen = false) {
+  finishZoom();
+  taken = null;
+  const showing = mover.getAnimations(), sliding = performance.now() < slidingUntil;
+  const outside = pen && within(pos).some((v, i) => Math.abs(v - pos[i]) > 0.5);
+  if (!flung && !sliding && !showing.length && !outside) return;
+  cancelAnimationFrame(flung);
+  flung = 0;
+  if (sliding) { // read before the glide is cancelled (it is one of `showing`), which would put the sheet at its end
+    const m = new DOMMatrix(getComputedStyle(mover).transform);
+    pos = [m.e, m.f];
+  }
+  for (const a of showing) a.cancel();
+  if (pen) pos = within(pos);
+  paint();
+}
+
+// `change()` alters the room the sheet has (full screen, the toolbar put away): the sheet is shown
+// moving from where it was to where it now belongs.
+function reshape(change) {
+  if (!current || !moves() || document.body.classList.contains('recording')) return change();
+  halt();
+  const was = mover.getBoundingClientRect();
+  change();
+  finishZoom();
+  const [left, top] = origin(), k = was.width / (PAGE_WIDTH * zoom);
+  if (!was.width || !Number.isFinite(k)) return;
+  mover.animate([{ transform: `translate(${was.left - left}px, ${was.top - top}px) scale(${k})` }, { transform: mover.style.transform }], { duration: 440, easing: SOFT });
+}
 
 // Size the sheet for the current zoom. Callers place() it afterwards.
 function layout() {
@@ -912,6 +1052,7 @@ function setPageHeight(height) {
 
 // Set the zoom outright and go to the top of the note: for opening one.
 function resetZoom(value) {
+  finishZoom();
   zoom = clampZoom(value);
   layout();
   place([0, restTop()]);
@@ -921,6 +1062,7 @@ function resetZoom(value) {
 // Zoom so that page point `hold` (in page px) stays at screen position (cx, cy), as far as the
 // bounds allow. The buttons give neither: the point in the middle of the window stays there.
 function setZoom(value, cx, cy, hold) {
+  finishZoom();
   const [left, top] = origin();
   cx ??= left + scroller.clientWidth / 2;
   cy ??= top + scroller.clientHeight / 2;
@@ -929,6 +1071,36 @@ function setZoom(value, cx, cy, hold) {
   layout();
   place([cx - left - hold[0] * zoom, cy - top - hold[1] * zoom]);
   showZoom();
+}
+
+// The same, shown happening: for the zoom buttons. As in a pinch, the picture the browser already has is
+// stretched, and the note is drawn sharp once it has arrived.
+function zoomTo(value, cx, cy) {
+  halt();
+  const to = clampZoom(value), was = zoom;
+  if (!current || !moves() || Math.abs(to - was) < 0.001) return setZoom(to, cx, cy);
+  const [left, top] = origin();
+  cx ??= left + scroller.clientWidth / 2;
+  cy ??= top + scroller.clientHeight / 2;
+  const hold = [(cx - left - pos[0]) / was, (cy - top - pos[1]) / was];
+  zoom = to;
+  const at = within([cx - left - hold[0] * to, cy - top - hold[1] * to]);
+  zoom = was;
+  mover.getBoundingClientRect(); // where it starts from takes effect before where it goes
+  mover.style.transition = `transform .32s ${SOFT}`;
+  mover.style.transform = `translate(${at[0]}px, ${at[1]}px) scale(${to / was})`;
+  zoomAnim = { to, at, timer: setTimeout(finishZoom, 330) };
+  showZoom(to);
+}
+// End a zoom that is being shown (at once, if something else wants the sheet).
+function finishZoom() {
+  if (!zoomAnim) return;
+  const { to, at, timer } = zoomAnim;
+  zoomAnim = null;
+  clearTimeout(timer);
+  zoom = to;
+  layout();
+  place(at);
 }
 
 // A two-finger pinch, while the fingers are down: { zoom, at }. #page keeps the scale it is drawn
@@ -944,17 +1116,21 @@ function setZoom(value, cx, cy, hold) {
 let pinch = null;
 
 function pinchMove(factor, x, y, hold) {
+  if (!pinch) halt();
   const fit = clampZoom(fitZoom());
   if (!pinch) pinch = { v: zoom, rest: inBand(zoom, fit) ? zoom : fit };
-  pinch.v = clampZoom(pinch.v * factor); // at a zoom limit the fingers' zoom stays with the sheet's, so pinching back moves it at once
+  // Past a zoom limit the sheet still gives a little (softZoom), and springs back as the fingers lift.
+  pinch.v = Math.min(MAX_ZOOM * 1.6, Math.max(MIN_ZOOM / 1.6, pinch.v * factor));
   const inside = inBand(pinch.v, fit);
   if (!inside) pinch.rest = fit;
-  const z = inside ? pinch.rest : pinch.v, held = inside && z === fit;
+  const z = inside ? pinch.rest : softZoom(pinch.v, MIN_ZOOM, MAX_ZOOM), held = inside && z === fit;
   pinch.zoom = z;
+  pinch.centre = [x, y];
   const [left, top] = origin();
   pinch.at = [x - left - hold[0] * z, y - top - hold[1] * z];
   if (held) pinch.at[0] = (scroller.clientWidth - PAGE_WIDTH * z) / 2; // held at fit-width, the sheet sits in the middle of the window
   mover.style.transition = '';
+  slidingUntil = 0;
   mover.style.transform = `translate(${pinch.at[0]}px, ${pinch.at[1]}px) scale(${z / zoom})`;
   showZoom(z);
   if (held) { zoomLabel.textContent = 'Fit'; zoomLabel.classList.add('caught'); }
@@ -962,7 +1138,7 @@ function pinchMove(factor, x, y, hold) {
 
 function pinchEnd() {
   if (!pinch) return;
-  const { zoom: reached, at } = pinch;
+  const { zoom: reached, at, centre } = pinch;
   pinch = null;
   // The same picture, now at its real size: the sheet takes the scale, the mover goes back to a
   // plain move to the very spot the fingers left it.
@@ -971,8 +1147,10 @@ function pinchEnd() {
   mover.style.transition = '';
   mover.style.transform = `translate(${at[0]}px, ${at[1]}px)`;
   mover.getBoundingClientRect(); // let that take effect before the next line, so a glide starts from here
-  place(at, true);               // if the fingers left it past an edge, it slides back inside
+  pos = at;
   showZoom();
+  if (reached !== clampZoom(reached)) zoomTo(reached, ...centre); // past a limit: back to it, about the fingers
+  else place(at, true);                                           // if the fingers left it past an edge, it slides back inside
 }
 
 const fitZoom = () => (scroller.clientWidth - GUTTER) / PAGE_WIDTH;
@@ -980,6 +1158,7 @@ const fitZoom = () => (scroller.clientWidth - GUTTER) / PAGE_WIDTH;
 // The room for the sheet changed (tablet rotated, window resized, full screen toggled).
 let lastFit = Infinity;
 function refit() {
+  finishZoom();
   layoutTabs();
   layoutPages();
   if (!current) return;
@@ -991,11 +1170,11 @@ function refit() {
 }
 addEventListener('resize', refit);
 
-$('zoom-out').onclick = () => setZoom(zoom / 1.25);
-$('zoom-in').onclick = () => setZoom(zoom * 1.25);
-$('zoom-label').onclick = () => setZoom(1);
+$('zoom-out').onclick = () => zoomTo((zoomAnim?.to ?? zoom) / 1.25);
+$('zoom-in').onclick = () => zoomTo((zoomAnim?.to ?? zoom) * 1.25);
+$('zoom-label').onclick = () => zoomTo(1);
 // Two fit buttons: one in the zoom strip, one in the full-screen rail.
-for (const btn of document.querySelectorAll('.fit-btn')) btn.onclick = () => setZoom(fitZoom());
+for (const btn of document.querySelectorAll('.fit-btn')) btn.onclick = () => zoomTo(fitZoom());
 
 // Mouse wheel and trackpad. Ctrl + wheel, which is also what a trackpad pinch sends, zooms about the pointer.
 scroller.addEventListener('wheel', e => {
@@ -1038,7 +1217,16 @@ frame.addEventListener('load', () => {
   space.loaded(); // the Add space mode (space.js) finds the note's gaps in it
   measure();
   if (restoreView) { place(restoreView.pos); restoreView = null; } // a tab coming back: only now is the note as tall as it was
-  syncPics();
+  frameShown(syncPics());
+});
+
+// A note being opened is shown once it is there to be seen: its document loaded and the pictures of the
+// pages in sight. Never longer than READY_WAIT: what is later than that arrives in view.
+const READY_WAIT = 350;
+let frameShown = () => {};
+const nextShown = () => new Promise(resolve => {
+  const late = setTimeout(resolve, READY_WAIT);
+  frameShown = pictures => pictures.then(() => { clearTimeout(late); resolve(); });
 });
 
 /* ---------- Page pictures ---------- */
@@ -1047,11 +1235,12 @@ frame.addEventListener('load', () => {
 // page comes within PICS_AHEAD pages of the view, and taken out again when it goes, so a note of 200 pages
 // costs what the pages in sight cost: to open, to hold and to draw. A page not yet drawn shows its paper.
 const PICS_AHEAD = 2, PICS_MOST = 12;
-function syncPics() {
+const coming = new WeakMap(); // a page whose picture is on its way -> the promise of it being shown
+function syncPics() { // resolves when the pictures of the pages in sight are there
   clearTimeout(picsTimer);
   picsTimer = 0;
   const doc = current, body = frame.contentDocument?.body;
-  if (!doc?.pages || !body || body.children.length !== doc.pages.length) return;
+  if (!doc?.pages || !body || body.children.length !== doc.pages.length) return Promise.resolve();
   const n = doc.pages.length, tops = pageTops(doc);
   const from = -pos[1] / zoom, to = (scroller.clientHeight - pos[1]) / zoom;
   let first = 0;
@@ -1070,18 +1259,29 @@ function syncPics() {
     if (picsWant.has(i)) has.add(i);
     else img.remove(); // out of sight: its decoded picture goes with it
   });
+  const inSight = [];
   for (const i of want) {
     if (has.has(i)) continue;
     const page = doc.pages[i];
-    pics.full(doc, page.n, () => current === doc && picsWant.has(i)).then(url => {
-      const el = current === doc && picsWant.has(i) && frame.contentDocument?.body?.children[i];
-      if (!url || !el || doc.pages[i] !== page || el.firstElementChild?.tagName === 'IMG') return;
-      const img = el.ownerDocument.createElement('img');
-      img.alt = '';
-      img.src = url;
-      el.prepend(img);
-    });
+    let shown = coming.get(page);
+    if (!shown) {
+      shown = pics.full(doc, page.n, () => current === doc && picsWant.has(i)).then(async url => {
+        const sheet = () => current === doc && picsWant.has(i) && doc.pages[i] === page && frame.contentDocument?.body?.children[i];
+        if (!url || !sheet()) return;
+        const img = sheet().ownerDocument.createElement('img');
+        img.alt = '';
+        img.src = url;
+        await img.decode?.().catch(() => {}); // decoded before it is put in: it appears whole, and nothing stops to decode it
+        const el = sheet();
+        if (!el || el.firstElementChild?.tagName === 'IMG') return;
+        el.prepend(img);
+        if (moves() && !document.body.classList.contains('preparing')) img.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 180 });
+      }).catch(() => {}).finally(() => coming.delete(page));
+      coming.set(page, shown);
+    }
+    if (i >= first && i <= last) inSight.push(shown);
   }
+  return Promise.all(inSight);
 }
 
 // Make the sheet as tall as the open note is: a paged note, its pages; a file, what is in it. Also
@@ -1101,7 +1301,7 @@ function measure() {
 
 const ink = createInk(svg, {
   surface: scroller, // fingers pan and pinch anywhere in the window, grey margin included
-  scroller: { scrollBy: ({ left = 0, top = 0 }) => panBy(left, top) }, // ink.js scrolls through this; see the view section
+  scroller: { scrollBy: ({ left = 0, top = 0 }) => drag(left, top), stop: halt, release }, // ink.js scrolls through this; see the view section
   onChange(strokes, items) {
     current.strokes = strokes;
     if (items.length || current.items) current.items = items;
@@ -1555,17 +1755,17 @@ const FOLLOW_LOW = 0.75, FOLLOW_TO = 0.4; // of the window's height: where writi
 const FOLLOW_WAIT = 700, FOLLOW_GLIDE = 0.45; // ms with the pen up first; s the slide takes
 const followOn = setting('follow-btn', 'followPen', true);
 // Note tabs: Off hides the strip (body.tabs-off in style.css); the sheet is re-fitted once the script has loaded.
-setting('tabs-btn', 'noteTabs', true, on => { document.body.classList.toggle('tabs-off', !on); setTimeout(refit); });
-let followTimer = 0, lowest = -Infinity, slidingUntil = 0;
-scroller.addEventListener('pointerdown', e => {
+setting('tabs-btn', 'noteTabs', true, on => {
+  const change = () => document.body.classList.toggle('tabs-off', !on);
+  if (!current) { change(); setTimeout(refit); return; }
+  reshape(() => { change(); refit(); });
+  if (on) enter(noteTabs, { from: 'translateY(-14px)' });
+});
+let followTimer = 0, lowest = -Infinity;
+scroller.addEventListener('pointerdown', e => { // (a slide under way is stopped by ink.js, before it measures the sheet: halt)
   if (e.pointerType !== 'pen') return;
   clearTimeout(followTimer);
   lowest = -Infinity;
-  if (performance.now() < slidingUntil) { // stop the slide where it is, before ink.js measures the sheet
-    const m = new DOMMatrix(getComputedStyle(mover).transform);
-    slidingUntil = 0;
-    place([m.e, m.f]);
-  }
 }, true);
 scroller.addEventListener('pointermove', e => { if (e.pointerType === 'pen' && e.buttons & 1) lowest = Math.max(lowest, e.clientY); }, { capture: true, passive: true });
 scroller.addEventListener('pointerup', e => {
@@ -1574,7 +1774,6 @@ scroller.addEventListener('pointerup', e => {
   followTimer = setTimeout(() => {
     const h = scroller.clientHeight, y = pos[1] + low * zoom; // where it is in the window now (the note may have been moved since)
     if (y < h * FOLLOW_LOW || y > h) return;
-    slidingUntil = performance.now() + FOLLOW_GLIDE * 1000;
     place([pos[0], pos[1] - (y - h * FOLLOW_TO)], FOLLOW_GLIDE);
   }, FOLLOW_WAIT);
 }, true);
@@ -1729,9 +1928,18 @@ let opening = false;
 async function openDoc(id) {
   if (opening) return;
   opening = true;
-  try { await swapTo(id); } finally { opening = false; }
+  try {
+    await swapTo(id);
+  } catch (error) { // whatever went wrong must not leave the note unseen
+    document.body.classList.remove('preparing', 'opening');
+    for (const a of scroller.getAnimations()) a.cancel();
+    throw error;
+  } finally {
+    opening = false;
+  }
 }
 async function swapTo(id) {
+  endLeave?.(); // a note still on its way back into its card is put away
   const had = openTabs.find(id);
   if (current && had === openTabs.active) return;
   nameInput.blur(); // a name being typed is kept before the note goes
@@ -1744,6 +1952,15 @@ async function swapTo(id) {
   if (doc.pages?.some(p => typeof p.img === 'string')) { // a PDF note saved the old way: its pictures go where they are kept
     await pics.absorb(doc);
     db.put(doc).catch(() => {});
+  }
+  // Another tab: the note in front slides off to the side the new one does not come from.
+  const recording = document.body.classList.contains('recording');
+  let away = null, side = 0;
+  if (current && document.body.classList.contains('editing') && moves() && !recording) {
+    const list = openTabs.list();
+    side = (had ? list.indexOf(had) : list.length) > list.indexOf(openTabs.active) ? 1 : -1;
+    away = leave(scroller, { to: `translateX(${-32 * side}px)`, duration: 110 });
+    await away;
   }
   if (current) await settle(); // the note being left is saved; from here to the swap below nothing waits, so nothing can be written and lost
   remember();
@@ -1760,9 +1977,13 @@ async function swapTo(id) {
   openTabs.activate(tab);
   pagesStale = true;
   const fromLibrary = !document.body.classList.contains('editing');
-  const cardBox = fromLibrary ? grid.querySelector(`.card[data-id="${CSS.escape(id)}"]`)?.getBoundingClientRect() : null; // the card the note grows out of
-  document.body.classList.add('editing'); // must be visible before fitZoom() measures the scroller
-  if (fromLibrary && !document.body.classList.contains('recording')) zoomIn($('editor'), cardBox); // not into a recording: it would be in the video
+  const card = fromLibrary ? grid.querySelector(`.card[data-id="${CSS.escape(id)}"]`) : null;
+  const cardBox = card?.querySelector('.card-thumb').getBoundingClientRect(); // the picture the note grows out of
+  const grow = fromLibrary && moves() && !recording; // not into a recording: it would be in the video
+  // Until the note is there to be seen the library stays up, with the card held down, and the editor is not shown.
+  if (grow) { document.body.classList.add('preparing', 'opening'); card?.classList.add('opening'); }
+  document.body.classList.add('editing'); // must be laid out before fitZoom() measures the scroller
+  const ready = grow || away ? nextShown() : null;
   layoutTabs();
   nameInput.value = doc.name;
   space.set(false);
@@ -1788,21 +2009,56 @@ async function swapTo(id) {
   }
   showPages();
   keepSession();
+  await ready;
+  if (grow) {
+    document.body.classList.remove('preparing');
+    zoomIn($('editor'), cardBox, $('library')).then(() => {
+      document.body.classList.remove('opening');
+      card?.classList.remove('opening');
+    });
+  }
+  if (away) {
+    away.undo();
+    enter(scroller, { from: `translateX(${32 * side}px)`, duration: 320 });
+  }
 }
 
 // To the library. The open notes stay as tabs and wait there, so the next note opened joins them (the cross of a tab closes one).
 // `keep` false: the note is closed too (the cross of the last tab).
+let endLeave = null; // while a note is on its way back to the library: ends that at once
 async function closeDoc(keep = true) {
+  endLeave?.();
   nameInput.blur();
   await settle();
   remember();
   if (!keep && openTabs.list().length <= 1) openTabs.clear(); else openTabs.activate(null);
   lasso.clear();
+  const id = current?.id, editor = $('editor'), library = $('library');
   current = null;
-  frame.srcdoc = ''; // drop the document; also guarantees a reload if the same note is reopened
-  showPages();
-  showLibrary(); // its first step shows the library at once
-  if (!document.body.classList.contains('recording')) settleIn($('library'));
+  document.body.classList.remove('preparing', 'opening'); // an opening still under way is over
+  for (const a of [...editor.getAnimations(), ...library.getAnimations()]) a.cancel();
+  // The note stays on the screen, over the library, until it has shrunk into its card (style.css, body.closing).
+  const calm = document.body.classList.contains('recording'), shrink = moves() && !calm && !document.body.classList.contains('wide');
+  if (shrink) document.body.classList.add('closing');
+  let over = false;
+  const put = () => {
+    if (over) return;
+    over = true;
+    endLeave = null;
+    document.body.classList.remove('closing');
+    frame.srcdoc = ''; // drop the document; also guarantees a reload if the same note is reopened
+    showPages();
+  };
+  endLeave = put;
+  await showLibrary(); // its first step shows the library at once
+  if (!shrink) {
+    put();
+    if (!calm) enter(library, { from: 'scale(1.03)' });
+  } else if (!over) {
+    const card = id && grid.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+    card?.scrollIntoView({ block: 'nearest' });
+    endLeave = zoomOut(editor, card?.querySelector('.card-thumb').getBoundingClientRect(), library, put).finish;
+  }
   keepSession();
 }
 $('back-btn').onclick = () => closeDoc();
@@ -2057,9 +2313,19 @@ addEventListener('export', e => {
 for (const btn of document.querySelectorAll('.theme-btn')) {
   btn.onclick = () => {
     const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = theme;
+    const change = () => { document.documentElement.dataset.theme = theme; };
+    if (document.startViewTransition && moves()) document.startViewTransition(change); // one theme fades into the other (iPadOS 18)
+    else change();
     try { localStorage.setItem('theme', theme); } catch { /* storage blocked: lasts for this visit only */ }
   };
+}
+
+// The tools in their new place come in from the edge they now live at.
+function arriveTools() {
+  if (!current || document.body.classList.contains('recording')) return;
+  const from = document.body.classList.contains('full') ? 'translateX(32px)' : 'translateY(-18px)';
+  Promise.all([...toolbar.querySelectorAll('.strip'), $('tools-toggle'), noteTabs].map(el => enter(el, { from })))
+    .then(() => dispatchEvent(new Event('settled'))); // browser.js places the browser by where the bars are
 }
 
 // Full screen is a layout (body.full: tools in a rail on the right) plus, on desktop, real full
@@ -2069,13 +2335,17 @@ for (const btn of document.querySelectorAll('.theme-btn')) {
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const fullBtn = $('full-btn');
 function setFull(on) {
+  const changed = document.body.classList.contains('full') !== on;
   const atStart = pos[1] >= restTop(); // at the note's first line: it stays there, wherever that now is (below the toolbar, or at the top beside the rail)
-  document.body.classList.toggle('full', on);
   fullBtn.setAttribute('aria-pressed', on);
   if (on && !isIOS && !document.fullscreenElement) document.documentElement.requestFullscreen?.()?.catch(() => {});
   if (!on && document.fullscreenElement) document.exitFullscreen();
-  refit();
-  if (current && atStart) place([pos[0], restTop()]);
+  reshape(() => {
+    document.body.classList.toggle('full', on);
+    refit();
+    if (current && atStart) place([pos[0], restTop()]);
+  });
+  if (changed) arriveTools();
 }
 const toggleFull = () => setFull(!document.body.classList.contains('full'));
 fullBtn.onclick = toggleFull;
@@ -2093,26 +2363,41 @@ let fullByLecture = false;
 wideBtn.onclick = () => {
   const on = document.body.classList.toggle('wide');
   wideBtn.setAttribute('aria-pressed', on);
-  if (on && lectureFull() && !document.body.classList.contains('full')) fullByLecture = true;
-  else if (on || !fullByLecture) return refit();
-  else fullByLecture = false;
-  setFull(on); // refits
+  if (on && lectureFull() && !document.body.classList.contains('full')) { fullByLecture = true; setFull(on); } // refits
+  else if (!on && fullByLecture) { fullByLecture = false; setFull(on); }
+  else refit();
+  if (current && !document.body.classList.contains('recording')) enter($('editor'), { from: 'scale(1.035)' }).then(() => dispatchEvent(new Event('settled')));
 };
 
 // The small arrow at the toolbar's edge puts the tools away and brings them back (body.tools-off in
 // style.css). Only the user does this, and the device remembers it.
 const toolsBtn = $('tools-toggle');
+let toolsAway = false;
 option(toolsBtn, 'toolsOff', off => {
-  const atStart = pos[1] >= restTop(); // at the note's first line: it stays there, wherever that now is
-  document.body.classList.toggle('tools-off', off);
+  toolsAway = off;
   toolsBtn.title = off ? 'Show the toolbar' : 'Hide the toolbar';
   toolsBtn.setAttribute('aria-label', toolsBtn.title);
   if (off) { // nothing that hangs from the toolbar stays behind
     showPanel(false);
     closeFlyouts();
   }
-  refit();
-  if (current && atStart) place([pos[0], restTop()]);
+  const change = () => {
+    if (toolsAway !== off) return; // tapped again meanwhile
+    const atStart = pos[1] >= restTop(); // at the note's first line: it stays there, wherever that now is
+    reshape(() => {
+      document.body.classList.toggle('tools-off', off);
+      refit();
+      if (current && atStart) place([pos[0], restTop()]);
+    });
+  };
+  if (off && current && moves()) { // the tools go first, then the note takes their room
+    const to = document.body.classList.contains('full') ? 'translateX(28px)' : 'translateY(-16px)';
+    const going = [...toolbar.querySelectorAll('.strip'), noteTabs].map(el => leave(el, { to, duration: 160 }));
+    Promise.all(going).then(() => { change(); for (const g of going) g.undo(); });
+  } else {
+    change();
+    if (!off) arriveTools();
+  }
 });
 
 /* ---------- Screen recording (the iPad app only) ---------- */
@@ -2504,10 +2789,10 @@ document.addEventListener('keydown', e => {
     toggleFull();
   } else if (key in SCROLL_KEYS) {
     e.preventDefault();
-    panBy(0, SCROLL_KEYS[key] * scroller.clientHeight * (e.shiftKey && key === ' ' ? -1 : 1));
+    place([pos[0], pos[1] - SCROLL_KEYS[key] * scroller.clientHeight * (e.shiftKey && key === ' ' ? -1 : 1)], true);
   } else if (key === 'home' || key === 'end') {
     e.preventDefault();
-    place([pos[0], key === 'home' ? Infinity : -Infinity]); // place() brings either back to the note's first or last line
+    place([pos[0], key === 'home' ? Infinity : -Infinity], true); // place() brings either back to the note's first or last line
   }
 });
 
@@ -2581,6 +2866,9 @@ async function runImportProbe(args) {
     closeDoc(false);
   }
 }
+
+// Safari on an iPad shows a button pressed (:active, style.css) only where something listens for touches.
+document.addEventListener('touchstart', () => {}, { passive: true });
 
 (async () => {
   await moveOldPictures().catch(() => {});

@@ -670,6 +670,7 @@ export function createInk(svg, { scroller, surface = svg, onChange, onZoom, onZo
       discard();
     }
     cancelAnimationFrame(glide);
+    scroller?.stop?.(isPen || fingerDraw); // a sheet still gliding is caught where it is (for the pen: within its edges), before anything is measured
     vel = null;
     noPress(); // a second touch is not a long press
     if (tool === 'hand' || (isTouch && (!fingerDraw || pans.size))) {
@@ -847,7 +848,10 @@ export function createInk(svg, { scroller, surface = svg, onChange, onZoom, onZo
       if (pinch || !pans.size) endZoom();
       svg.style.cursor = CURSORS[tool];
       const flick = !pinch && vel && e.type === 'pointerup' && e.pointerType !== 'mouse' && e.timeStamp - vel.t < 60;
-      if (flick) coast();
+      if (scroller?.release) { // the app has the physics (a bounce at the edges): it is told once the last finger is up
+        if (!pans.size) scroller.release(flick ? vel : null);
+        vel = null;
+      } else if (flick) coast();
       else vel = null;
     }
     if (act && act.id === e.pointerId) {

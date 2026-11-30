@@ -56,6 +56,7 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
     watch.observe(body, { subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-expanded'] });
     for (const el of [scroller, ...bars]) size.observe(el);
     addEventListener('resize', later);
+    addEventListener('settled', later); // the bars have finished moving into place (app.js, arriveTools)
     sync();
   }
 
@@ -67,6 +68,7 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
     watch.disconnect();
     size.disconnect();
     removeEventListener('resize', later);
+    removeEventListener('settled', later);
     shell.postMessage({ on: false });
   }
 

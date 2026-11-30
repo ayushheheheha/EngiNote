@@ -9,6 +9,7 @@
 // Either way the ink below moves with what it was written on (ink.shift).
 // The model, and the document a note is shown as, are in pages.js.
 import { PAGE_WIDTH, GAP_MARK, kids, spacerStyle, pageTops, inkedPages, addPage, removePage } from './pages.js';
+import { moves } from './motion.js';
 
 const GAP = 600;                    // page px: how tall a new gap is
 const MIN_GAP = 40, MAX_GAP = 6000; // what a gap can be dragged to
@@ -239,6 +240,7 @@ export function createSpace({ button, mover, frame, ink, note, resize }) {
     on = value;
     button.setAttribute('aria-pressed', on);
     refresh();
+    if (on && moves()) layer.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240, easing: 'ease-out' });
   }
   button.onclick = () => set(!on);
   new ResizeObserver(refresh).observe(mover); // the sheet changes size with the zoom and with the note's height

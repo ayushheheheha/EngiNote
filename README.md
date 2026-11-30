@@ -31,6 +31,7 @@ Import your notes as HTML or PDF files, or start a blank notebook, and write ove
 
 **Getting around**
 - Fingers scroll and pinch to zoom; only the stylus (or mouse) draws, so a resting palm never leaves a mark. A toggle lets fingers draw instead.
+- Everything moves: a note stretches past its edges and past the zoom limits and springs back, the zoom buttons glide, a note grows out of its card and shrinks back into it, tabs slide, cards and panels glide into place (`motion.js`, checked by `node motion.test.mjs`). With the device's "Reduce motion" on, screens simply change. A pen landing on a moving page stops it at once.
 - Pinch-zoom skips a band of zoom around fit-width, as Freenotes does: pinching in, the note follows your fingers to the band's lower edge, jumps to fit-width, stays there while your fingers cross the band, then jumps on to where they are; pinching out is the same the other way. No animation, no slowing. The zoom label says "Fit" while it is held (`fitband.js`, checked by `node fitband.test.mjs`).
 - Light and dark themes.
 - Full screen, with the tools in a thin rail at the side.
