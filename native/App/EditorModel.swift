@@ -577,7 +577,8 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     private func showFound() {
         guard found.indices.contains(foundAt) else { return view.clearSelection() }
         view.setCurrentSelection(found[foundAt], animate: true)
-        view.go(to: found[foundAt])
+        // with room round it: not against the top edge, nor under the keyboard
+        if let page = found[foundAt].pages.first { view.go(to: found[foundAt].bounds(for: page).insetBy(dx: 0, dy: -150), on: page) }
     }
 
     func endSearch() {
