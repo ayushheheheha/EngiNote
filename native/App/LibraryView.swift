@@ -121,8 +121,14 @@ struct LibraryView: View {
         List(selection: $selection) {
             NavigationLink(value: "all") { Label("All notebooks", systemImage: "books.vertical") }
             NavigationLink(value: "recordings") { Label("Recordings", systemImage: "video") }
-            NavigationLink(value: "bin") { Label("Recently Deleted", systemImage: "trash") }
-                .badge(store.binned.count)
+            // (the count is part of the row: .badge on the link took the row's value away, and a tap selected nothing)
+            NavigationLink(value: "bin") {
+                HStack {
+                    Label("Recently Deleted", systemImage: "trash")
+                    Spacer()
+                    if !store.binned.isEmpty { Text("\(store.binned.count)").foregroundStyle(.secondary).monospacedDigit() }
+                }
+            }
             Section("Folders") {
                 ForEach(store.folders) { f in
                     NavigationLink(value: f.id) { Label(f.name, systemImage: "folder") }
