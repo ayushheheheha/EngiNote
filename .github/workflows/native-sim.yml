@@ -44,12 +44,16 @@ jobs:
       - name: Tap through the library
         working-directory: native
         run: |
-          xcodebuild test             -project EngiNoteNative.xcodeproj -scheme EngiNoteNative -configuration Debug             -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-tests 2>&1 | tee tests.log             | grep -E "error:|Test Case|Executed|\*\* TEST|XCTAssert|failed" | head -120
-          test ${PIPESTATUS[0]} -eq 0
+          xcodebuild test             -project EngiNoteNative.xcodeproj -scheme EngiNoteNative -configuration Debug             -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-tests -resultBundlePath taps.xcresult 2>&1 | tee tests.log             | grep -E "error:|Test Case|Executed|\*\* TEST|XCTAssert|failed" | head -120
+          result=${PIPESTATUS[0]}
+          mkdir -p ../out
+          cp tests.log ../out/
+          xcrun xcresulttool export attachments --path taps.xcresult --output-path ../out/tap-shots || true
+          test $result -eq 0
 
       - name: Start it, wait, and look
         run: |
-          mkdir out
+          mkdir -p out
           xcrun simctl install "$UDID" native/build/Build/Products/Debug-iphonesimulator/EngiNoteNative.app
           app=com.engikode.enginote.native
           look() { # name, seconds to wait, then the launch flags

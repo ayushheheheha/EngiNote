@@ -12,7 +12,13 @@ final class LibraryTests: XCTestCase {
             let row = app.cells.staticTexts[place].firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 20), "no row \(place)")
             row.tap()
-            XCTAssertTrue(shows.waitForExistence(timeout: 10), "tapping \(place) did not open it")
+            if !shows.waitForExistence(timeout: 10) {
+                print("SCREEN after tapping \(place):\n\(app.debugDescription)")
+                let shot = XCTAttachment(screenshot: app.screenshot())
+                shot.lifetime = .keepAlways
+                add(shot)
+                XCTFail("tapping \(place) did not open it")
+            }
         }
 
         tap("Recordings", app.staticTexts["No recordings yet"])
