@@ -8,10 +8,17 @@ enum Tool: Equatable {
     case eraser, hand, text, lasso
 }
 
+/// The PDF view with the notebook's own undo history, which the whole view (and the keyboard) then uses.
+final class NotePDFView: PDFView {
+    let history = UndoManager()
+    override var undoManager: UndoManager? { history }
+}
+
 /// One open notebook. The pages are a PDFDocument shown by PDFView; each page gets a PageOverlay
 /// (text and pictures, a PencilKit canvas, the tools' marks) laid over it. The tray chooses the tool.
 @MainActor
-final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIPencilInteractionDelegate {
+final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverlayViewProvider, PKCanvasViewDelegate,
+                         UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
     @Published private(set) var info: NotebookInfo
     let store: Store
     let document: PDFDocument
@@ -26,15 +33,24 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     @Published var isFit = true
     @Published var hasSelection = false
     @Published var hasCover: Bool
-    private weak var selected: PageOverlay?
+    @Published var canUndo = false
+    @Published var canRedo = false
+    @Published var ruler = false { didSet { placeRuler() } }
+    /// Where the quick palette is open (a point of the window), if it is.
+    @Published var palette: CGPoint?
+    @Published private(set) var found: [PDFSelection] = []
+    @Published private(set) var foundAt = 0
+    private(set) var selected: PageOverlay?
 
     private var saved: [PDFPage: Data] = [:]            // each page's drawing as last saved
     private var items: [PDFPage: [Item]] = [:]
-    private var overlays: [PDFPage: PageOverlay] = [:]
+    private(set) var overlays: [PDFPage: PageOverlay] = [:]
+    private var known: [PDFPage: PKDrawing] = [:]       // each shown page's drawing as undo last knew it
+    private var touched: Set<PDFPage> = []              // written on since it was opened: kept, since undo points at it
     private var dirty: Set<PDFPage> = []
     private var structureDirty = false, itemsDirty = false
     private var saveTask: Task<Void, Never>?
-    private var quiet = false
+    private var revision: [PDFPage: Int] = [:]
 
     init(info: NotebookInfo, store: Store) {
         self.info = info
@@ -58,8 +74,12 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
 
     // MARK: the view
 
-    private(set) lazy var view: PDFView = {
-        let v = PDFView()
+    private let watch = PenWatch(target: nil, action: nil)
+    private let shadow = PenShadow()
+    private var feedback: UICanvasFeedbackGenerator?
+
+    private(set) lazy var view: NotePDFView = {
+        let v = NotePDFView()
         v.displayMode = .singlePageContinuous
         v.displayDirection = .vertical
         v.autoScales = true
@@ -67,7 +87,6 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         v.pageOverlayViewProvider = self
         v.isInMarkupMode = true
         v.document = document
-        let watch = PenWatch(target: nil, action: nil)
         watch.down = { [weak self] t in self?.penDown(t) }
         watch.move = { [weak self] t in self?.penMoved(t) }
         watch.up = { [weak self] in self?.penUp() }
@@ -76,9 +95,24 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         let pencil = UIPencilInteraction()
         pencil.delegate = self
         v.addInteraction(pencil)
-        v.layer.addSublayer(ghost)
-        NotificationCenter.default.addObserver(self, selector: #selector(scaleChanged), name: .PDFViewScaleChanged, object: v)
-        NotificationCenter.default.addObserver(self, selector: #selector(pageTurned), name: .PDFViewPageChanged, object: v)
+        // two fingers tapped: undo; three: redo
+        for fingers in [2, 3] {
+            let tap = UITapGestureRecognizer(target: self, action: fingers == 2 ? #selector(twoFingers) : #selector(threeFingers))
+            tap.numberOfTouchesRequired = fingers
+            tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
+            v.addGestureRecognizer(tap)
+        }
+        v.addSubview(shadow)
+        feedback = UICanvasFeedbackGenerator(view: v)
+        allowPen()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(scaleChanged), name: .PDFViewScaleChanged, object: v)
+        center.addObserver(self, selector: #selector(pageTurned), name: .PDFViewPageChanged, object: v)
+        for name in [Notification.Name.NSUndoManagerDidCloseUndoGroup, .NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            center.addObserver(self, selector: #selector(historyChanged), name: name, object: v.history)
+        }
         // back where the note was left: the page and the zoom
         if let place = UserDefaults.standard.array(forKey: "place-" + info.id) as? [Double], place.count == 2 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak v] in
@@ -86,10 +120,15 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
                 let fit = v.scaleFactorForSizeToFit
                 if fit > 0, abs(place[1] - 1) > 0.02 { v.scaleFactor = fit * place[1] }
                 if let p = self.document.page(at: Int(place[0])) { v.go(to: p) }
+                self.pageIndex = self.currentIndex
             }
         }
         return v
     }()
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    @objc private func twoFingers() { undo() }
+    @objc private func threeFingers() { redo() }
 
     private var scrollView: UIScrollView? {
         func find(_ v: UIView) -> UIScrollView? {
@@ -107,17 +146,26 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
         if let o = overlays[page] { return o }
         let o = PageOverlay(page: page, model: self)
-        o.canvas.delegate = self
         if let d = saved[page], let drawing = try? PKDrawing(data: d) { o.canvas.drawing = drawing }
+        known[page] = o.canvas.drawing
+        o.canvas.delegate = self
         o.items = items[page] ?? []
         overlays[page] = o
         o.configure()
         return o
     }
 
+    /// A page that scrolls away and was only read is let go of, so that a long PDF does not fill the memory.
+    func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
+        guard let o = overlays[page], o === overlayView, !touched.contains(page), !o.busy else { return }
+        overlays[page] = nil
+        known[page] = nil
+    }
+
     var firstOverlay: PageOverlay? { document.page(at: 0).flatMap { overlays[$0] } }
 
     private func overlay(of canvas: PKCanvasView) -> PageOverlay? { canvas.superview as? PageOverlay }
+    private var frontOverlay: PageOverlay? { view.currentPage.flatMap { overlays[$0] } }
 
     // MARK: tools
 
@@ -126,6 +174,11 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         if case .pen(let id) = tool, let p = Prefs.shared.pen(id) { return p.color }
         if case .pen(let id) = previous, let p = Prefs.shared.pen(id) { return p.color }
         return "#111111"
+    }
+
+    var currentPen: Pen? {
+        if case .pen(let id) = tool { return Prefs.shared.pen(id) }
+        return nil
     }
 
     private func toolChanged(from old: Tool) {
@@ -137,10 +190,23 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     /// The tool, a pen's settings, the eraser's size or "draw with a finger" changed.
     func refreshTools() {
         if case .pen(let id) = tool, Prefs.shared.pen(id) == nil { tool = .pen(Prefs.shared.pens[0].id); return }
+        allowPen()
         overlays.values.forEach { $0.configure() }
+        objectWillChange.send()
+    }
+
+    /// Which touches count as the pen's: the Pencil's, and a finger's when fingers draw.
+    private func allowPen() {
+        let fingers = UserDefaults.standard.bool(forKey: "fingerDraws")
+        watch.allowedTouchTypes = (fingers ? [UITouch.TouchType.pencil, .direct] : [.pencil]).map { NSNumber(value: $0.rawValue) }
     }
 
     func back() { tool = previous }
+
+    private func placeRuler() {
+        let front = frontOverlay
+        for o in overlays.values { o.canvas.isRulerActive = ruler && o === front }
+    }
 
     func selectionChanged(_ o: PageOverlay) {
         if o.hasSelection {
@@ -152,11 +218,33 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
 
     func recolourSelection(_ hex: String) { selected?.recolour(hex) }
     func deleteSelection() { selected?.deleteSelection() }
+    func copySelection() { selected?.copySelection(); objectWillChange.send() }
+    func duplicateSelection() { selected?.duplicateSelection() }
+
+    /// What was copied, onto the middle of what is on the screen.
+    func paste() {
+        guard let clip = Clipping.held, let o = frontOverlay else { return }
+        tool = .lasso
+        var middle = o.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), from: view)
+        middle = CGPoint(x: min(max(middle.x, 40), max(40, o.bounds.width - 40)), y: min(max(middle.y, 40), max(40, o.bounds.height - 40)))
+        o.place(clip, middle: middle)
+    }
+
+    /// All the ink of the page in front, gone (one undo step).
+    func clearPage() {
+        guard let o = frontOverlay, !o.canvas.drawing.strokes.isEmpty else { return }
+        o.clearSelection()
+        change(o, drawing: PKDrawing(), items: o.items)
+    }
 
     // MARK: Apple Pencil: double-tap and squeeze do what Settings says
 
-    private func pencil(_ key: String) {
+    private func pencil(_ key: String, at point: CGPoint?) {
         switch UserDefaults.standard.string(forKey: key) {
+        case "palette":
+            if palette != nil { palette = nil; return }
+            let at = point ?? CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            palette = view.convert(at, to: nil)
         case "eraser": tool = tool == .eraser ? previous : .eraser
         case "undo": undo()
         case "redo": redo()
@@ -167,48 +255,101 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         }
     }
 
+    private var hover: CGPoint?   // where the Pencil last hovered, in the view
+
     nonisolated func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
-        Task { @MainActor in self.pencil("pencilTap") }
+        Task { @MainActor in self.pencil("pencilTap", at: self.hover) }
     }
 
     nonisolated func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
         let ended = squeeze.phase == .ended
-        Task { @MainActor in if ended { self.pencil("pencilSqueeze") } }
+        Task { @MainActor in if ended { self.pencil("pencilSqueeze", at: self.hover) } }
     }
 
-    // MARK: the pen, watched: the hold that makes a shape, "page follows pen", Studio's pen path
+    // MARK: the pen, watched: the shadow, the hold that makes a shape, "page follows pen", Studio's pen path
 
     private var isDown = false
     private var anchor = CGPoint.zero
-    private var lastMove: TimeInterval = 0
-    private var lastTrace: TimeInterval = 0
     private var lastY: CGFloat = 0
+    private var lastTrace: TimeInterval = 0
     private var follow: Task<Void, Never>?
+    private weak var penOn: PageOverlay?
+    private var path: [CGPoint] = []        // the stroke being drawn, in its page's points
+    private var shape: [CGPoint]?           // what it is going to become, once held still
+    private var holding: Timer?
+
+    private var darkPaper: Bool { info.imported != true && info.paper.color == "#111111" }
+
+    private func cast(_ t: UITouch) {
+        guard t.type == .pencil, UserDefaults.standard.bool(forKey: "penShadow") else { return }
+        shadow.show(tip: t.location(in: view), azimuth: t.azimuthAngle(in: view), altitude: t.altitudeAngle, roll: t.rollAngle, lift: 0, onDark: darkPaper)
+    }
 
     private func penDown(_ t: UITouch) {
         isDown = true
         follow?.cancel()
-        ghost.isHidden = true
-        anchor = t.location(in: view)
-        lastMove = t.timestamp
+        palette = nil
+        shape = nil
+        let p = t.location(in: view)
+        penOn = overlays.values.first { $0.window != nil && $0.bounds.contains(t.location(in: $0)) }
+        path = penOn.map { [t.location(in: $0)] } ?? []
+        anchor = p
+        lastY = p.y
+        cast(t)
+        waitForHold()
     }
 
     private func penMoved(_ t: UITouch) {
         let p = t.location(in: view)
+        cast(t)
         if hypot(p.x - anchor.x, p.y - anchor.y) > 4 {
             anchor = p
-            lastMove = t.timestamp
+            if shape == nil { waitForHold() }
         }
         lastY = p.y
+        if let o = penOn {
+            let q = t.location(in: o)
+            if let s = shape {
+                // a line that has been held can still be aimed: its far end follows the tip
+                if let a = s.first, let b = s.last, Shapes.isLine(s), hypot(a.x - b.x, a.y - b.y) > 1 {
+                    shape = Shapes.straight(a, Shapes.aim(a, q))
+                    showShape(on: o)
+                }
+            } else { path.append(q) }
+        }
         if t.type == .pencil, t.timestamp - lastTrace > 0.05 {
             lastTrace = t.timestamp
             Recording.shared.pen(at: t.location(in: nil), down: true)
         }
     }
 
+    private func waitForHold() {
+        holding?.invalidate()
+        holding = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.held() } }
+    }
+
+    /// The tip has rested: if what was drawn is a line, an ellipse, a rectangle or a triangle, it is shown at once.
+    private func held() {
+        guard isDown, shape == nil, let o = penOn, let pen = currentPen, pen.type != "laser",
+              UserDefaults.standard.bool(forKey: "holdShape"),
+              let clean = Shapes.recognise(path, min: 24 * Double(o.k)) else { return }
+        shape = clean
+        showShape(on: o)
+        feedback?.pathCompleted(at: anchor)
+    }
+
+    private func showShape(on o: PageOverlay) {
+        guard let s = shape, let pen = currentPen else { return }
+        o.preview(s, color: pen.uiColor, width: pen.tool(k: o.k).width)
+    }
+
     private func penUp() {
         isDown = false
-        guard UserDefaults.standard.bool(forKey: "followPen"), case .pen(let id) = tool, Prefs.shared.pen(id)?.type != "laser" else { return }
+        holding?.invalidate()
+        shadow.hide()
+        // the preview goes when the stroke has taken its shape (finalize), or shortly if no stroke came of it
+        if let o = penOn, shape != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak o] in o?.preview(nil) } }
+        guard UserDefaults.standard.bool(forKey: "followPen"), let pen = currentPen, pen.type != "laser" else { return }
         let y = lastY, h = view.bounds.height
         guard y > 0.75 * h else { return }
         follow = Task { [weak self] in
@@ -219,97 +360,75 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         }
     }
 
-    // The shadow of the hovering Pencil: it leans the way the pen leans, and pales as the pen rises.
-    private let ghost: CAGradientLayer = {
-        let g = CAGradientLayer()
-        g.colors = [UIColor.black.withAlphaComponent(0.4).cgColor, UIColor.black.withAlphaComponent(0).cgColor]
-        g.startPoint = CGPoint(x: 0, y: 0.5)
-        g.endPoint = CGPoint(x: 1, y: 0.5)
-        g.anchorPoint = CGPoint(x: 0, y: 0.5)
-        g.cornerRadius = 7
-        g.isHidden = true
-        return g
-    }()
-
     @objc private func hovered(_ g: UIHoverGestureRecognizer) {
         let p = g.location(in: view)
-        if g.state == .began || g.state == .changed { Recording.shared.pen(at: g.location(in: nil), down: false) }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        guard g.state == .began || g.state == .changed, !isDown, UserDefaults.standard.bool(forKey: "penShadow"), g.altitudeAngle < .pi / 2 - 0.01 else {
-            ghost.isHidden = true
-            return
-        }
-        // ponytail: if the shadow points the wrong way on the device, flip the sign of the azimuth here
-        ghost.isHidden = false
-        ghost.bounds = CGRect(x: 0, y: 0, width: 50 + 170 * cos(g.altitudeAngle), height: 14)
-        ghost.position = p
-        ghost.transform = CATransform3DMakeRotation(g.azimuthAngle(in: view), 0, 0, 1)
-        ghost.opacity = Float(0.55 * (1 - 0.6 * min(max(g.zOffset, 0), 1)))
+        let over = g.state == .began || g.state == .changed
+        if over { hover = p; Recording.shared.pen(at: g.location(in: nil), down: false) }
+        guard !isDown else { return }
+        // altitude is 0 for a pointer that is not a Pencil (a trackpad): no shadow then
+        guard over, g.altitudeAngle > 0, UserDefaults.standard.bool(forKey: "penShadow") else { return shadow.hide() }
+        shadow.show(tip: p, azimuth: g.azimuthAngle(in: view), altitude: g.altitudeAngle, roll: g.rollAngle, lift: g.zOffset, onDark: darkPaper)
     }
 
-    // MARK: PKCanvasViewDelegate
+    // MARK: PKCanvasViewDelegate: each use of a tool is one step of undo
 
-    private weak var endedOn: PKCanvasView?
-    private weak var changedOn: PKCanvasView?
-    private var held = false
+    private weak var inUse: PKCanvasView?
+    private var usedTool = Tool.hand
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-        endedOn = nil
-        changedOn = nil
-        if let s = selected { s.clearSelection() }
+        finalize(canvasView)       // whatever the last use left unrecorded
+        inUse = canvasView
+        usedTool = tool
+        selected?.clearSelection()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        if let o = overlay(of: canvasView) { dirty.insert(o.page) }
-        scheduleSave()
-        guard !quiet else { return }
-        changedOn = canvasView
-        finishStroke()
+        if inUse !== canvasView { finalize(canvasView) }
     }
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-        if tool == .eraser {
-            if UserDefaults.standard.bool(forKey: "autoErase") { back() }
-            return
+        if inUse === canvasView { inUse = nil }
+        DispatchQueue.main.async { [weak self, weak canvasView] in
+            guard let self, let c = canvasView, self.inUse !== c else { return }
+            self.finalize(c)
+            if self.usedTool == .eraser, self.tool == .eraser, UserDefaults.standard.bool(forKey: "autoErase") { self.back() }
         }
-        held = ProcessInfo.processInfo.systemUptime - lastMove >= 0.5
-        endedOn = canvasView
-        finishStroke()
     }
 
-    /// Once a stroke is both lifted and in the drawing: a stroke held still at its end becomes the clean
-    /// shape it was meant to be, and a glow pen's stroke gets its halo.
-    private func finishStroke() {
-        guard let c = endedOn, c === changedOn, let o = overlay(of: c), case .pen(let id) = tool, let pen = Prefs.shared.pen(id) else { return }
-        endedOn = nil
-        changedOn = nil
-        let old = c.drawing
-        var strokes = old.strokes
-        guard var last = strokes.popLast() else { return }
-        var changed = false
-        if held {
-            let pts = last.path.map { $0.location.applying(last.transform) }
-            let widths = last.path.map { $0.size.width }.sorted()
-            if let clean = Shapes.recognise(pts, min: 24 * Double(o.k)), !widths.isEmpty {
-                last = EditorModel.stroke(clean, ink: last.ink, width: widths[widths.count / 2])
+    /// If a canvas's drawing is not what undo last knew: a stroke held into a shape takes it, a glow pen's stroke
+    /// gets its halo, and the whole change is recorded.
+    func finalize(_ canvas: PKCanvasView) {
+        guard let o = overlay(of: canvas), let before = known[o.page] else { return }
+        var now = canvas.drawing
+        guard now != before else { return }
+        if case .pen(let id) = usedTool, let pen = Prefs.shared.pen(id), now.strokes.count == before.strokes.count + 1, var last = now.strokes.last {
+            var changed = false
+            var clean = shape
+            if clean == nil, pen.type == "highlighter", pen.straight == true {
+                let pts = last.path.map { $0.location.applying(last.transform) }
+                if let s = Shapes.recognise(pts, min: 24 * Double(o.k)), Shapes.isLine(s) { clean = s }
+            }
+            if let clean {
+                let widths = last.path.map { $0.size.width }.sorted()
+                if !widths.isEmpty {
+                    last = EditorModel.stroke(clean, ink: last.ink, width: widths[widths.count / 2])
+                    changed = true
+                }
+            }
+            var strokes = Array(now.strokes.dropLast())
+            if pen.type == "glow" {
+                strokes.append(Pen.halo(of: last, color: pen.uiColor))
                 changed = true
             }
-        }
-        if pen.type == "glow" {
-            let halo = last.path.map {
-                PKStrokePoint(location: $0.location, timeOffset: $0.timeOffset, size: CGSize(width: $0.size.width * 3.5, height: $0.size.height * 3.5),
-                              opacity: $0.opacity, force: $0.force, azimuth: $0.azimuth, altitude: $0.altitude)
+            if changed {
+                strokes.append(last)
+                now = PKDrawing(strokes: strokes)
             }
-            strokes.append(PKStroke(ink: PKInk(.marker, color: pen.uiColor.withAlphaComponent(0.3)),
-                                    path: PKStrokePath(controlPoints: halo, creationDate: Date()), transform: last.transform, mask: nil))
-            changed = true
         }
-        guard changed else { return }
-        strokes.append(last)
-        registerRestore(o, drawing: old, items: o.items)
-        quietly { c.drawing = PKDrawing(strokes: strokes) }
+        shape = nil
+        o.preview(nil)
+        registerRestore(o, drawing: before, items: o.items)
+        show(now, on: o)
     }
 
     static func stroke(_ pts: [CGPoint], ink: PKInk, width: CGFloat) -> PKStroke {
@@ -319,48 +438,71 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         return PKStroke(ink: ink, path: PKStrokePath(controlPoints: cps, creationDate: Date()), transform: .identity, mask: nil)
     }
 
-    // MARK: changes the app makes itself (lasso, shapes, text, pictures), and their undo
+    // MARK: changes and their undo
 
-    /// Set a canvas's drawing without the stroke-finishing above looking at it.
-    func quietly(_ work: () -> Void) {
-        quiet = true
-        work()
-        quiet = false
+    /// This is now the page's ink (no undo step of its own).
+    func show(_ drawing: PKDrawing, on o: PageOverlay) {
+        known[o.page] = drawing
+        if o.canvas.drawing != drawing { o.canvas.drawing = drawing }
+        mark(o.page)
     }
 
-    private var undoer: UndoManager? { view.undoManager }
-    func undo() { undoer?.undo() }
-    func redo() { undoer?.redo() }
+    private func mark(_ page: PDFPage) {
+        touched.insert(page)
+        dirty.insert(page)
+        revision[page, default: 0] += 1
+        scheduleSave()
+    }
+
+    @objc private func historyChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.canUndo = self.view.history.canUndo
+            self.canRedo = self.view.history.canRedo
+        }
+    }
+
+    func undo() { finishText(); if view.history.canUndo { view.history.undo() } }
+    func redo() { if view.history.canRedo { view.history.redo() } }
+    private func finishText() { overlays.values.forEach { $0.endText() } }
 
     /// Undo puts this drawing and these items back (and redo what was there before that).
     func registerRestore(_ o: PageOverlay, drawing: PKDrawing, items its: [Item]) {
-        undoer?.registerUndo(withTarget: o) { [weak self] o in
-            guard let self else { return }
-            let d = o.canvas.drawing, i = o.items
-            o.clearSelection()
-            self.registerRestore(o, drawing: d, items: i)
-            self.quietly { o.canvas.drawing = drawing }
-            self.set(o, its)
+        view.history.registerUndo(withTarget: o) { [weak self] o in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let d = o.canvas.drawing, i = o.items
+                o.clearSelection()
+                self.registerRestore(o, drawing: d, items: i)
+                self.show(drawing, on: o)
+                self.set(o, its)
+            }
         }
     }
 
     /// A new drawing and/or new items for a page, undoable.
     func change(_ o: PageOverlay, drawing: PKDrawing?, items its: [Item]) {
         registerRestore(o, drawing: o.canvas.drawing, items: o.items)
-        if let drawing { quietly { o.canvas.drawing = drawing } }
+        if let drawing { show(drawing, on: o) }
         set(o, its)
+    }
+
+    /// The lasso has moved things (they are already where they are to be): recorded as one step.
+    func moved(_ o: PageOverlay, from drawing: PKDrawing, items its: [Item]) {
+        registerRestore(o, drawing: drawing, items: its)
+        set(o, o.items)
     }
 
     private func set(_ o: PageOverlay, _ its: [Item]) {
         o.items = its
         items[o.page] = its.isEmpty ? nil : its
         itemsDirty = true
-        scheduleSave()
+        mark(o.page)
     }
 
     /// A picture from Photos or the clipboard, put in the middle of what is on the screen.
     func addPicture(_ image: UIImage) {
-        guard let page = view.currentPage, let o = overlays[page] else { return }
+        guard let o = frontOverlay else { return }
         let name = "img-\(UUID().uuidString.prefix(8)).jpg"
         let longest = max(image.size.width, image.size.height)
         let scale = min(1, 2000 / max(longest, 1))
@@ -382,6 +524,7 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         let fit = view.scaleFactorForSizeToFit
         zoom = fit > 0 ? view.scaleFactor / fit : 1
         isFit = abs(zoom - 1) < 0.005
+        shadow.hide()
         magnet?.cancel()
         // Freenotes' band round fit-width: a pinch that ends inside it settles on fit-width.
         // ponytail: it settles after the pinch, where the web app's fitband.js skips the band while pinching.
@@ -394,13 +537,77 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     }
     private var magnet: Task<Void, Never>?
 
-    @objc private func pageTurned() { DispatchQueue.main.async { [weak self] in if let self { self.pageIndex = self.currentIndex } } }
+    @objc private func pageTurned() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pageIndex = self.currentIndex
+            if self.ruler { self.placeRuler() }
+        }
+    }
 
-    func fitWidth() { UIView.animate(withDuration: 0.2) { self.view.scaleFactor = self.view.scaleFactorForSizeToFit } }
+    func fitWidth() {
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+            self.view.scaleFactor = self.view.scaleFactorForSizeToFit
+        }
+    }
     func zoom(by f: CGFloat) {
         let fit = view.scaleFactorForSizeToFit
-        view.scaleFactor = min(max(view.scaleFactor * f, fit * 0.4), fit * 8)
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+            self.view.scaleFactor = min(max(self.view.scaleFactor * f, fit * 0.4), fit * 8)
+        }
     }
+
+    // MARK: finding words, and the PDF's own contents
+
+    func search(_ text: String) {
+        let words = text.trimmingCharacters(in: .whitespaces)
+        found = words.count < 2 ? [] : document.findString(words, withOptions: [.caseInsensitive])
+        found.forEach { $0.color = UIColor.systemYellow.withAlphaComponent(0.45) }
+        view.highlightedSelections = found.isEmpty ? nil : found
+        foundAt = 0
+        showFound()
+    }
+
+    func step(_ by: Int) {
+        guard !found.isEmpty else { return }
+        foundAt = (foundAt + by + found.count) % found.count
+        showFound()
+    }
+
+    private func showFound() {
+        guard found.indices.contains(foundAt) else { return view.clearSelection() }
+        view.setCurrentSelection(found[foundAt], animate: true)
+        view.go(to: found[foundAt])
+    }
+
+    func endSearch() {
+        found = []
+        view.highlightedSelections = nil
+        view.clearSelection()
+    }
+
+    struct Heading: Identifiable {
+        let id: Int
+        let title: String
+        let depth: Int
+        let page: Int
+    }
+
+    /// The PDF's table of contents, flattened.
+    private(set) lazy var contents: [Heading] = {
+        var list: [Heading] = []
+        func walk(_ node: PDFOutline, _ depth: Int) {
+            for i in 0..<node.numberOfChildren {
+                guard let child = node.child(at: i), list.count < 2000 else { continue }
+                if let page = child.destination?.page {
+                    list.append(Heading(id: list.count, title: child.label ?? "Untitled", depth: depth, page: document.index(for: page)))
+                }
+                walk(child, depth + 1)
+            }
+        }
+        if let root = document.outlineRoot { walk(root, 0) }
+        return list
+    }()
 
     // MARK: saving
 
@@ -408,15 +615,25 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
-            if !Task.isCancelled { self?.saveNow() }
+            if !Task.isCancelled { self?.autosave() }
         }
+    }
+
+    private func autosave() {
+        if isDown { scheduleSave() } else { write() }   // never under a stroke being drawn
     }
 
     private var eachPage: [PDFPage] { (0..<document.pageCount).compactMap { document.page(at: $0) } }
 
+    /// Everything, now: what is being typed too.
     func saveNow() {
+        finishText()
+        overlays.values.forEach { finalize($0.canvas) }
+        write()
+    }
+
+    private func write() {
         saveTask?.cancel()
-        overlays.values.forEach { $0.endText() }
         UserDefaults.standard.set([Double(currentIndex), Double(zoom)], forKey: "place-" + info.id)
         guard structureDirty || itemsDirty || !dirty.isEmpty else { return }
         if structureDirty { store.writePDF(document, id: info.id) }
@@ -448,10 +665,16 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
     /// Add space: a blank page of the notebook's paper after this one.
     func addPage(after at: Int? = nil) {
         let at = at ?? currentIndex
-        let size = document.page(at: at)?.bounds(for: .mediaBox).size ?? CGSize(width: Paper.width, height: info.paper.pageHeight)
+        let size = document.page(at: at)?.shownSize ?? CGSize(width: Paper.width, height: info.paper.pageHeight)
         let page = PaperPDF.blankPage(paper: info.paper, size: size)
         document.insert(page, at: min(at + 1, document.pageCount))
         pagesChanged(go: page)
+    }
+
+    /// Is there anything of the user's on this page?
+    func written(_ at: Int) -> Bool {
+        guard let p = document.page(at: at) else { return false }
+        return !(drawing(for: p)?.strokes.isEmpty ?? true) || !(overlays[p]?.items ?? items[p] ?? []).isEmpty
     }
 
     func deletePage(_ at: Int) {
@@ -465,7 +688,9 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         overlays[p] = nil
         saved[p] = nil
         items[p] = nil
+        known[p] = nil
         dirty.remove(p)
+        touched.remove(p)
     }
 
     func duplicatePage(_ at: Int) {
@@ -483,12 +708,13 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         pagesChanged(go: p)
     }
 
-    /// This page's own paper: another template or colour. What is written on it stays.
+    /// This page's own paper: another template or colour. What is written on it stays. (Notebooks only: on an
+    /// imported PDF it would throw the page itself away.)
     func restyle(_ at: Int, template: String? = nil, color: String? = nil) {
-        guard let old = document.page(at: at) else { return }
+        guard info.imported != true, let old = document.page(at: at) else { return }
         var paper = info.paper
         if let color, color != paper.color { paper.line = color == "#111111" ? "#44444c" : paper.line }
-        let page = PaperPDF.blankPage(paper: paper, size: old.bounds(for: .mediaBox).size, template: template, color: color)
+        let page = PaperPDF.blankPage(paper: paper, size: old.shownSize, template: template, color: color)
         saved[page] = drawing(for: old)?.dataRepresentation()
         items[page] = overlays[old]?.items ?? items[old]
         document.removePage(at: at)
@@ -497,9 +723,10 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         pagesChanged(go: page)
     }
 
-    /// Moving, copying or deleting pages clears undo (as in the web app).
+    /// Moving, copying or deleting pages clears undo.
     private func pagesChanged(go page: PDFPage?) {
-        undoer?.removeAllActions()
+        view.history.removeAllActions()
+        historyChanged()
         structureDirty = true
         itemsDirty = true
         pageCount = document.pageCount
@@ -519,56 +746,88 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         return nil
     }
 
-    /// A page as it looks: paper, text and pictures, ink. `scale`: pixels for each of the page's points.
+    // MARK: a page as a picture
+
+    /// A page as it looks: the PDF, text and pictures, ink. Into a context whose y grows downwards.
     private func paint(_ p: PDFPage, in rect: CGRect, _ c: CGContext, inkScale: CGFloat) {
-        let box = p.bounds(for: .mediaBox)
+        let size = p.shownSize
         c.saveGState()
-        c.translateBy(x: 0, y: rect.height)
-        c.scaleBy(x: rect.width / box.width, y: -rect.height / box.height)
-        p.draw(with: .mediaBox, to: c)
+        c.translateBy(x: rect.minX, y: rect.maxY)
+        c.scaleBy(x: rect.width / max(size.width, 1), y: -rect.height / max(size.height, 1))
+        p.draw(with: .cropBox, to: c)
         c.restoreGState()
         for it in overlays[p]?.items ?? items[p] ?? [] { it.draw(k: rect.width / CGFloat(Paper.width), folder: folder) }
         if let d = drawing(for: p), !d.strokes.isEmpty {
-            // the ink is in the overlay's points, which are the page's
-            d.image(from: CGRect(origin: .zero, size: box.size), scale: inkScale).draw(in: rect)
+            // the ink is in the page's points; only the part that has ink is made into a picture
+            let area = d.bounds.insetBy(dx: -4, dy: -4).intersection(CGRect(origin: .zero, size: size))
+            guard !area.isNull, area.width >= 1, area.height >= 1 else { return }
+            let f = rect.width / max(size.width, 1)
+            EditorModel.image(of: d, from: area, scale: inkScale)
+                .draw(in: CGRect(x: rect.minX + area.minX * f, y: rect.minY + area.minY * f, width: area.width * f, height: area.height * f))
         }
+    }
+
+    /// Ink as it is on paper, whatever the app's theme.
+    static func image(of drawing: PKDrawing, from area: CGRect, scale: CGFloat) -> UIImage {
+        var image = UIImage()
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent { image = drawing.image(from: area, scale: scale) }
+        return image
+    }
+
+    private let thumbs = NSCache<NSString, UIImage>()
+
+    /// Changes when the page's picture would.
+    func thumbnailKey(_ index: Int) -> String {
+        guard let p = document.page(at: index) else { return "-" }
+        return "\(ObjectIdentifier(p).hashValue)-\(revision[p] ?? 0)"
     }
 
     func thumbnail(_ index: Int, width: CGFloat) -> UIImage? {
         guard let p = document.page(at: index) else { return nil }
-        let box = p.bounds(for: .mediaBox)
+        let key = "\(thumbnailKey(index))-\(Int(width))" as NSString
+        if let hit = thumbs.object(forKey: key) { return hit }
+        let box = p.shownSize
         let size = CGSize(width: width, height: width * box.height / max(box.width, 1))
-        return UIGraphicsImageRenderer(size: size).image { ctx in
+        let image = UIGraphicsImageRenderer(size: size).image { ctx in
             UIColor.white.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
-            paint(p, in: CGRect(origin: .zero, size: size), ctx.cgContext, inkScale: size.width / box.width)
+            paint(p, in: CGRect(origin: .zero, size: size), ctx.cgContext, inkScale: 2 * size.width / max(box.width, 1))
         }
+        thumbs.setObject(image, forKey: key)
+        return image
     }
 
     // MARK: export
 
-    /// The notebook as one flat PDF: the pages with the text, pictures and ink drawn on them.
-    func exportPDF() -> URL? {
+    /// The notebook as one flat PDF: the pages with the text, pictures and ink drawn on them. A page at a time,
+    /// so that the screen stays alive through a long one.
+    func exportPDF(progress: (Int, Int) -> Void = { _, _ in }) async -> URL? {
         saveNow()
-        guard let first = document.page(at: 0) else { return nil }
-        let name = Recorder.fileSafe(info.name)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).pdf")
-        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: first.bounds(for: .mediaBox).size))
-        do {
-            try renderer.writePDF(to: url) { ctx in
-                for p in eachPage {
-                    let rect = CGRect(origin: .zero, size: p.bounds(for: .mediaBox).size)
-                    ctx.beginPage(withBounds: rect, pageInfo: [:])
-                    paint(p, in: rect, ctx.cgContext, inkScale: 3)
-                }
+        let pages = eachPage
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(Recorder.fileSafe(info.name)).pdf")
+        guard !pages.isEmpty, let c = CGContext(url as CFURL, mediaBox: nil, nil) else { return nil }
+        for (i, p) in pages.enumerated() {
+            progress(i + 1, pages.count)
+            var rect = CGRect(origin: .zero, size: p.shownSize)
+            let box = Data(bytes: &rect, count: MemoryLayout<CGRect>.size)
+            autoreleasepool {
+                c.beginPDFPage([kCGPDFContextMediaBox as String: box] as CFDictionary)
+                c.saveGState()
+                c.translateBy(x: 0, y: rect.height)
+                c.scaleBy(x: 1, y: -1)
+                UIGraphicsPushContext(c)
+                paint(p, in: rect, c, inkScale: 2.5)
+                UIGraphicsPopContext()
+                c.restoreGState()
+                c.endPDFPage()
             }
-            return url
-        } catch {
-            return nil
+            if i % 4 == 3 { await Task.yield() }
         }
+        c.closePDF()
+        return url
     }
 
-    // MARK: the promo cover: EngiKode's title page in front of the note (the web app's cover.js, drawn once into a PDF page)
+    // MARK: the promo cover: EngiKode's title page in front of the note (cover.js, drawn once into a PDF page)
 
     private var coverSource: PDFDocument?
 
@@ -586,7 +845,7 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
             js.evaluateScript(EditorModel.plainScript(fonts))
             js.evaluateScript(EditorModel.plainScript(cover))
             guard let html = js.evaluateScript("doc(false)")?.toString(), html.hasPrefix("<!doctype"),
-                  let made = await HTMLRenderer.document(html: html, base: nil, height: 506),
+                  let made = await CoverRenderer.document(html: html, height: 506),
                   let page = made.page(at: 0) else { return Notice.shared.say("The cover could not be made.") }
             coverSource = made   // the page needs its PDF alive
             document.insert(page, at: 0)
@@ -594,6 +853,22 @@ final class EditorModel: NSObject, ObservableObject, Identifiable, PDFPageOverla
         }
         UserDefaults.standard.set(hasCover, forKey: "cover-" + info.id)
         pagesChanged(go: document.page(at: 0))
+    }
+
+    // MARK: for the simulator check (SelfTest.swift): what otherwise only a Pencil could do
+
+    /// A stroke lands as if the tool in hand had just drawn it; `held`: the shape it was held into.
+    func test(stroke: PKStroke, on o: PageOverlay, held: [CGPoint]? = nil) {
+        inUse = nil
+        usedTool = tool
+        shape = held
+        o.canvas.drawing = PKDrawing(strokes: o.canvas.drawing.strokes + [stroke])
+        finalize(o.canvas)
+    }
+
+    func demoShadow() {
+        let at = CGPoint(x: view.bounds.midX - 60, y: view.bounds.midY - 60)
+        shadow.show(tip: at, azimuth: 0.75, altitude: 0.55, roll: 0.5, lift: 0, onDark: darkPaper)
     }
 
     /// A web module as a plain script: its imports dropped and its exports made ordinary declarations.

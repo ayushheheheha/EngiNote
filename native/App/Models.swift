@@ -32,7 +32,8 @@ struct NotebookInfo: Codable, Identifiable, Hashable {
     var folderID: String?
     var updatedAt: Date
     var paper: Paper
-    var imported: Bool?   // made from a PDF or a web page, not a blank notebook
+    var imported: Bool?   // made from a PDF, not a blank notebook
+    var deleted: Date?    // when it was put in Recently Deleted (nil: it is in the library)
 }
 
 struct LibraryIndex: Codable {

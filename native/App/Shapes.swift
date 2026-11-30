@@ -27,6 +27,19 @@ enum Shapes {
         return hypot(p.x - a.x - t * dx, p.y - a.y - t * dy)
     }
 
+    /// The points of a straight line.
+    static func straight(_ a: P, _ b: P) -> [P] {
+        let n = max(2, Int(hypot(b.x - a.x, b.y - a.y) / step))
+        return (0...n).map { P(x: a.x + (b.x - a.x) * Double($0) / Double(n), y: a.y + (b.y - a.y) * Double($0) / Double(n)) }
+    }
+
+    /// Is this recognised shape a straight line (and not something closed)?
+    static func isLine(_ s: [P]) -> Bool {
+        guard s.count >= 2, let a = s.first, let b = s.last else { return false }
+        let chord = hypot(b.x - a.x, b.y - a.y)
+        return chord > 1 && length(s) < chord * 1.001
+    }
+
     /// Where a straight line from `a` should end for a tip at `b`: on the level, the upright or a 45° when within 3° of one.
     static func aim(_ a: P, _ b: P) -> P {
         let dx = Double(b.x - a.x), dy = Double(b.y - a.y), angle = atan2(dy, dx)

@@ -94,3 +94,11 @@ enum PaperPDF {
         }
     }
 }
+
+extension PDFPage {
+    /// The size the page is shown at: its crop box, turned as the page is turned.
+    var shownSize: CGSize {
+        let b = bounds(for: .cropBox).size
+        return rotation % 180 == 0 ? b : CGSize(width: b.height, height: b.width)
+    }
+}

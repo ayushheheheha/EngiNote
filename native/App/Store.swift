@@ -21,6 +21,26 @@ final class Store: ObservableObject {
                 notebooks = idx.notebooks
             }
         }
+        // what has waited its time in Recently Deleted goes for good
+        for old in notebooks where old.deleted.map({ Date().timeIntervalSince($0) > Store.keepDays * 86_400 }) == true { delete(old.id) }
+    }
+
+    static let keepDays = 30.0
+    /// The notebooks of the library, and those waiting in Recently Deleted.
+    var kept: [NotebookInfo] { notebooks.filter { $0.deleted == nil } }
+    var binned: [NotebookInfo] { notebooks.filter { $0.deleted != nil }.sorted { ($0.deleted ?? .distantPast) > ($1.deleted ?? .distantPast) } }
+
+    func trash(_ id: String) {
+        guard let i = notebooks.firstIndex(where: { $0.id == id }) else { return }
+        notebooks[i].deleted = Date()
+        save()
+    }
+
+    func recover(_ id: String) {
+        guard let i = notebooks.firstIndex(where: { $0.id == id }) else { return }
+        notebooks[i].deleted = nil
+        if let f = notebooks[i].folderID, !hasFolder(f) { notebooks[i].folderID = nil }
+        save()
     }
 
     private var indexURL: URL { root.appendingPathComponent("index.json") }
@@ -85,11 +105,12 @@ final class Store: ObservableObject {
         return info
     }
 
-    /// An imported PDF file becomes a notebook with that file as its pages.
+    /// An imported PDF file becomes a notebook with that file as its pages. Nil: not a PDF that can be read
+    /// (damaged, empty, or locked with a password).
     func importPDF(at url: URL, folder: String?) -> NotebookInfo? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard PDFDocument(url: url) != nil else { return nil }
+        guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0 else { return nil }
         let nid = safeID(nil)
         try? FileManager.default.createDirectory(at: dir(nid), withIntermediateDirectories: true)
         do { try FileManager.default.copyItem(at: url, to: pdfURL(nid)) } catch { return nil }
@@ -128,6 +149,7 @@ final class Store: ObservableObject {
         copy.id = nid
         copy.name = src.name + " copy"
         copy.updatedAt = Date()
+        copy.deleted = nil
         notebooks.append(copy)
         save()
     }
