@@ -41,6 +41,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|BUILD" | sort -u | head -150
           test ${PIPESTATUS[0]} -eq 0
 
+      - name: Tap through the library
+        working-directory: native
+        run: |
+          xcodebuild test             -project EngiNoteNative.xcodeproj -scheme EngiNoteNative -configuration Debug             -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-tests 2>&1 | tee tests.log             | grep -E "error:|Test Case|Executed|\*\* TEST|XCTAssert|failed" | head -120
+          test ${PIPESTATUS[0]} -eq 0
+
       - name: Start it, wait, and look
         run: |
           mkdir out

@@ -117,15 +117,15 @@ struct LibraryView: View {
     // MARK: sidebar
 
     private var sidebar: some View {
+        // Each row is a link carrying its place's name: that is what a tap selects.
         List(selection: $selection) {
-            Label("All notebooks", systemImage: "books.vertical").tag("all" as String?)
-            Label("Recordings", systemImage: "video").tag("recordings" as String?)
-            Label("Recently Deleted", systemImage: "trash").tag("bin" as String?)
+            NavigationLink(value: "all") { Label("All notebooks", systemImage: "books.vertical") }
+            NavigationLink(value: "recordings") { Label("Recordings", systemImage: "video") }
+            NavigationLink(value: "bin") { Label("Recently Deleted", systemImage: "trash") }
                 .badge(store.binned.count)
             Section("Folders") {
                 ForEach(store.folders) { f in
-                    Label(f.name, systemImage: "folder")
-                        .tag(f.id as String?)
+                    NavigationLink(value: f.id) { Label(f.name, systemImage: "folder") }
                         .contextMenu {
                             Button { renameText = f.name; renameTarget = Rename(id: f.id, isFolder: true) } label: { Label("Rename", systemImage: "pencil") }
                             Button(role: .destructive) { deleteFolder = f } label: { Label("Delete", systemImage: "trash") }
