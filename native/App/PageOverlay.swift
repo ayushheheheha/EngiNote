@@ -171,20 +171,7 @@ final class PageOverlay: UIView, UITextViewDelegate {
             sharpen()
             renderItems()
             configure()
-            DispatchQueue.main.async { [weak self] in self?.redraw() }
         }
-    }
-
-    /// Ink put on a canvas before it had its size has been seen not to appear (in the simulator, on a relaunch):
-    /// once the canvas is laid out its drawing is put on it afresh.
-    private func redraw() {
-        let drawing = canvas.drawing
-        guard !drawing.strokes.isEmpty else { return }
-        let listener = canvas.delegate
-        canvas.delegate = nil
-        canvas.drawing = PKDrawing()
-        canvas.drawing = drawing
-        canvas.delegate = listener
     }
 
     /// The ink is drawn `s` times finer than the page's points, so that it stays sharp when the page is zoomed

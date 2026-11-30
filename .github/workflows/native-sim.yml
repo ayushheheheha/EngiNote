@@ -54,24 +54,29 @@ jobs:
             xcrun simctl terminate "$UDID" $app || true
             sleep 2
           }
-          timeline() { # name, then the launch flags: one launch, looked at several times
-            name=$1; shift
-            xcrun simctl launch "$UDID" $app "$@"
-            was=0
-            for at in 6 12 24 40; do
-              sleep $((at - was)); was=$at
-              xcrun simctl io "$UDID" screenshot "out/t-$name-${at}s.png"
-            done
-            xcrun simctl terminate "$UDID" $app || true
-            sleep 2
-          }
-          look 04-checks 75 -selftest -demo-checks -theme light
+          look 01-ink 16 -selftest -demo-ink -theme light
+          look 02-zoom 14 -demo-zoom -theme light
+          look 02b-zoom-unsharpened 14 -demo-zoom -nosharp -theme light
+          look 03-dark 14 -theme dark -demo-shadow
+          look 04-checks 75 -demo-checks -theme dark
           data=$(xcrun simctl get_app_container "$UDID" $app data)
           cp "$data/Documents/checks.txt" out/ || echo "FAIL no report" > out/checks.txt
-          timeline a-sharp -theme light
-          timeline b-sharp -theme light
-          timeline c-nosharp -nosharp -theme light
-          timeline d-nosharp -nosharp -theme light
+          look 05-pdf 14 -theme light
+          look 05b-relaunch 8 -theme dark
+          look 05c-relaunch 8 -theme light
+          look 05d-relaunch 8 -theme light
+          look 06-penpanel 16 -demo-penpanel -theme light
+          look 07-palette 14 -demo-palette -theme light
+          look 08-shadow 14 -demo-shadow -theme light
+          look 09-search 14 -demo-search -theme light
+          look 10-panes 14 -demo-panes -theme light
+          look 11-wide 14 -demo-wide -theme dark
+          look 12-full 14 -demo-full -theme light
+          look 13-cover 18 -demo-cover -theme light
+          look 14-library 12 -demo-library -theme light
+          xcrun simctl launch "$UDID" $app
+          sleep 6
+          xcrun simctl io "$UDID" screenshot out/15-reopened.png
           xcrun simctl spawn "$UDID" log show --last 3m --style compact --predicate 'process == "EngiNoteNative"' > out/app.log 2>&1 || true
           echo "--- crash reports:"; ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i enginote || echo none
           cp ~/Library/Logs/DiagnosticReports/EngiNote* out/ 2>/dev/null || true
