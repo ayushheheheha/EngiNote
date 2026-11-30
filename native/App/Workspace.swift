@@ -26,8 +26,14 @@ final class Workspace: ObservableObject {
     }
 
     func bring(_ id: String) {
-        front?.saveNow()
+        let was = front
+        was?.saveNow()
         frontID = id
+        // the same tool stays in the hand from one note to the next
+        if let was, let now = front, was !== now {
+            now.tool = was.tool
+            now.refreshTools()
+        }
         remember()
     }
 
@@ -56,7 +62,7 @@ final class Workspace: ObservableObject {
         guard self.store == nil else { return }
         self.store = store
         guard let s = UserDefaults.standard.dictionary(forKey: "session"), let ids = s["ids"] as? [String] else { return }
-        open = ids.prefix(Workspace.most).compactMap { id in store.notebooks.first { $0.id == id }.map { EditorModel(info: $0, store: store) } }
+        open = ids.prefix(Workspace.most).compactMap { id in store.kept.first { $0.id == id }.map { EditorModel(info: $0, store: store) } }
         frontID = (s["front"] as? String).flatMap { f in open.contains { $0.id == f } ? f : nil } ?? open.last?.id
         showing = (s["showing"] as? Bool ?? false) && !open.isEmpty
     }
@@ -111,7 +117,6 @@ struct WorkspaceView: View {
     @StateObject private var chrome = Chrome()
     @ObservedObject private var rec = Recording.shared
     @ObservedObject private var notice = Notice.shared
-    @AppStorage("noteTabs") private var tabsOn = true
     @AppStorage("recMin") private var recSmall = false
     @Environment(\.scenePhase) private var phase
 
@@ -121,7 +126,7 @@ struct WorkspaceView: View {
             ZStack {
                 (chrome.wide ? Color.black : Color(uiColor: .systemGray6)).ignoresSafeArea()
                 if let model = work.front {
-                    editor(model, top: chrome.wide ? 0 : geo.safeAreaInsets.top, narrow: geo.size.width < 1000)
+                    NoteScreen(model: model, work: work, chrome: chrome, top: chrome.wide ? 0 : geo.safeAreaInsets.top, narrow: geo.size.width < 1000)
                         .frame(width: geo.size.width, height: chrome.wide ? min(geo.size.height, geo.size.width * 9 / 16) : geo.size.height)
                         .clipped()
                 }
@@ -135,7 +140,16 @@ struct WorkspaceView: View {
                     Text("\(rec.count)").font(.system(size: 180, weight: .bold, design: .rounded)).foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.6), radius: 20).allowsHitTesting(false)
                 }
-                if rec.asking { Precheck() }
+                if rec.asking { Precheck().transition(.scale(scale: 0.92).combined(with: .opacity)) }
+                if let model = work.front { PaletteLayer(model: model) }
+                if let busy = chrome.busy {
+                    ZStack {
+                        Color.black.opacity(0.35)
+                        VStack(spacing: 12) { ProgressView(); Text(busy).font(.callout).monospacedDigit() }
+                            .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                    .transition(.opacity)
+                }
                 if let text = notice.text {
                     VStack {
                         Spacer()
@@ -149,6 +163,8 @@ struct WorkspaceView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: notice.text)
+            .animation(.spring(duration: 0.3, bounce: 0.2), value: rec.asking)
+            .animation(.easeInOut(duration: 0.2), value: chrome.busy == nil)
         }
         .ignoresSafeArea()
         .statusBarHidden()
@@ -157,12 +173,27 @@ struct WorkspaceView: View {
             if p != .active { work.open.forEach { $0.saveNow() } }
             rec.away(p != .active)
         }
-        .onChange(of: work.frontID, initial: true) { _, _ in rec.title = work.front?.info.name ?? "" }
+        .onChange(of: work.frontID, initial: true) { _, _ in
+            rec.title = work.front?.info.name ?? ""
+            chrome.search = false
+        }
         .onDisappear { if chrome.wide { chrome.setWide(false) } }
         .task { await SelfTest.run(work, chrome) }
     }
+}
 
-    private func editor(_ model: EditorModel, top: CGFloat, narrow: Bool) -> some View {
+/// The note in front with everything round it. A view of its own, watching the note: the lasso's bar, the page
+/// number and the undo buttons follow what happens in it.
+private struct NoteScreen: View {
+    @ObservedObject var model: EditorModel
+    @ObservedObject var work: Workspace
+    @ObservedObject var chrome: Chrome
+    let top: CGFloat
+    let narrow: Bool
+    @AppStorage("noteTabs") private var tabsOn = true
+    @AppStorage("quickBar") private var quickBar = true
+
+    var body: some View {
         VStack(spacing: 6) {
             if !chrome.full, !chrome.toolsOff {
                 TopBar(model: model, chrome: chrome, narrow: narrow, back: work.toLibrary)
@@ -171,25 +202,48 @@ struct WorkspaceView: View {
             if tabsOn, !chrome.wide, !chrome.toolsOff, !work.open.isEmpty {
                 TabStrip(work: work).padding(.horizontal, 10).padding(.top, chrome.full ? top + 8 : 0)
             }
+            // under the tabs: the words being looked for; else (upright) the zoom, and the pen's sizes and colours
+            if chrome.search {
+                FindBar(model: model) { chrome.search = false; model.endSearch() }
+                    .padding(.top, chrome.toolsOff || chrome.full ? top + 8 : 0)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            } else if !chrome.wide, !chrome.toolsOff, !chrome.full, !chrome.browser, quickBar || narrow {
+                HStack(spacing: 8) {
+                    if narrow { ZoomStrip(model: model).scaleEffect(0.8).frame(width: 210, height: 44) }
+                    Spacer(minLength: 0)
+                    if quickBar { QuickBar(model: model) }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
             ZStack {
-                PDFHost(model: model).id(model.id)
-                if chrome.browser { BrowserHost { chrome.browser = false } }
+                PDFHost(model: model).id(model.id).transition(.opacity)
+                if chrome.browser { BrowserHost { chrome.browser = false }.transition(.move(edge: .bottom).combined(with: .opacity)) }
                 if chrome.pages {
                     PagesPanel(model: model).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+                if !chrome.wide, !chrome.pages, model.pageCount > 1 {
+                    Button { withAnimation(.spring(duration: 0.3)) { chrome.pages = true } } label: {
+                        Text("\(model.pageIndex + 1) / \(model.pageCount)").font(.caption.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 12).frame(height: 30).glass()
+                    }
+                    .tint(.primary)
+                    .padding(.leading, 14).padding(.bottom, 76)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .accessibilityLabel("Page \(model.pageIndex + 1) of \(model.pageCount). Shows the pages")
                 }
                 if chrome.full, !chrome.toolsOff {
                     Tray(model: model, chrome: chrome, vertical: true)
                         .frame(width: 56).glass(RoundedRectangle(cornerRadius: 28))
                         .padding(.vertical, 50).padding(.trailing, 10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
                 if model.hasSelection {
                     LassoBar(model: model).padding(.bottom, 84).frame(maxHeight: .infinity, alignment: .bottom)
-                }
-                if narrow, !chrome.full, !chrome.toolsOff {
-                    ZoomStrip(model: model).scaleEffect(0.8, anchor: .topLeading).padding(.leading, 10).padding(.top, 2)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
                 if chrome.calc { CalcPane(open: $chrome.calc) }
                 // the small arrow that puts the tools away, and brings them back
@@ -202,7 +256,9 @@ struct WorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .accessibilityLabel(chrome.toolsOff ? "Show the tools" : "Put the tools away")
             }
+            .animation(.spring(duration: 0.32, bounce: 0.18), value: [chrome.search, chrome.browser, chrome.pages, model.hasSelection, chrome.full])
         }
+        .animation(.spring(duration: 0.35, bounce: 0.1), value: [chrome.full, chrome.toolsOff, chrome.wide])
         .background(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.04, green: 0.05, blue: 0.09, alpha: 1) : .systemGray5 }))
     }
 }
@@ -269,13 +325,98 @@ struct TabStrip: View {
     }
 }
 
+/// The quick palette, where the Pencil was squeezed (kept on the screen). A touch elsewhere puts it away.
+struct PaletteLayer: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if let at = model.palette {
+                    Color.black.opacity(0.001).onTapGesture { model.palette = nil }
+                    let r = Palette.radius + 36
+                    Palette(model: model)
+                        .position(x: min(max(at.x, r), max(r, geo.size.width - r)), y: min(max(at.y, r), max(r, geo.size.height - r)))
+                        .transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(duration: 0.3, bounce: 0.3), value: model.palette)
+        }
+    }
+}
+
+/// Words in the PDF: type, and step through where they are.
+struct FindBar: View {
+    @ObservedObject var model: EditorModel
+    let close: () -> Void
+    @State private var words = ""
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Find in this PDF", text: $words)
+                .focused($typing).frame(width: 220).submitLabel(.search).autocorrectionDisabled()
+                .onSubmit { model.search(words) }
+            Text(model.found.isEmpty ? "None" : "\(model.foundAt + 1) of \(model.found.count)")
+                .font(.callout.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 70)
+            IconButton(symbol: "chevron.up", label: "Previous") { model.step(-1) }
+            IconButton(symbol: "chevron.down", label: "Next") { model.step(1) }
+            IconButton(symbol: "xmark", label: "Stop finding", action: close)
+        }
+        .tint(.primary)
+        .padding(.leading, 16).padding(.trailing, 6).frame(height: 48)
+        .glass()
+        .onAppear { typing = true }
+    }
+}
+
 /// The pages as a column of small pictures: tap to jump, press and drag to reorder, and a menu on each
-/// (add, duplicate, its own paper, delete).
+/// (add, duplicate, its own paper, delete). A PDF with a table of contents shows that too.
 struct PagesPanel: View {
     @ObservedObject var model: EditorModel
+    @State private var showContents = false
+    @State private var doomed: Int?
     private let colours = [("White", "#ffffff"), ("Cream", "#fbf2d8"), ("Black", "#111111")]
 
     var body: some View {
+        VStack(spacing: 4) {
+            if !model.contents.isEmpty {
+                Picker("Show", selection: $showContents) {
+                    Text("Pages").tag(false)
+                    Text("Contents").tag(true)
+                }
+                .pickerStyle(.segmented).padding([.horizontal, .top], 8)
+            }
+            if showContents { contentsList } else { pageList }
+        }
+        .frame(width: showContents ? 280 : 170)
+        .glass(RoundedRectangle(cornerRadius: 22))
+        .padding(.leading, 10).padding(.vertical, 10)
+        .confirmationDialog("Delete this page?", isPresented: Binding(get: { doomed != nil }, set: { if !$0 { doomed = nil } }), titleVisibility: .visible) {
+            Button("Delete the page and what is on it", role: .destructive) { if let i = doomed { model.deletePage(i) } }
+        } message: { Text("This cannot be undone.") }
+    }
+
+    private var contentsList: some View {
+        List(model.contents) { h in
+            Button { model.go(to: h.page) } label: {
+                HStack {
+                    Text(h.title).font(h.depth == 0 ? .callout.weight(.semibold) : .callout).lineLimit(2)
+                    Spacer()
+                    Text("\(h.page + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .padding(.leading, CGFloat(h.depth) * 12)
+            }
+            .tint(.primary)
+            .listRowBackground(Color.clear)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var pageList: some View {
+        ScrollViewReader { scroll in
         List {
             ForEach(0..<model.pageCount, id: \.self) { i in
                 VStack(spacing: 4) {
@@ -286,6 +427,7 @@ struct PagesPanel: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { model.go(to: i) }
+                .id(i)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
@@ -297,23 +439,26 @@ struct PagesPanel: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .frame(width: 170)
-        .glass(RoundedRectangle(cornerRadius: 22))
-        .padding(.leading, 10).padding(.vertical, 10)
+        .onAppear { scroll.scrollTo(model.pageIndex, anchor: .center) }
+        }
     }
 
     private func menu(_ i: Int) -> some View {
         Menu {
             Button { model.addPage(after: i) } label: { Label("Add a page after", systemImage: "plus.rectangle.portrait") }
             Button { model.duplicatePage(i) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
-            Menu("Template") {
-                ForEach(Paper.templates, id: \.self) { t in Button(t.capitalized) { model.restyle(i, template: t) } }
+            if model.info.imported != true {   // on an imported PDF this would throw its page away
+                Menu("Template") {
+                    ForEach(Paper.templates, id: \.self) { t in Button(t.capitalized) { model.restyle(i, template: t) } }
+                }
+                Menu("Colour") {
+                    ForEach(colours, id: \.1) { c in Button(c.0) { model.restyle(i, color: c.1) } }
+                }
             }
-            Menu("Colour") {
-                ForEach(colours, id: \.1) { c in Button(c.0) { model.restyle(i, color: c.1) } }
-            }
-            Button(role: .destructive) { model.deletePage(i) } label: { Label("Delete", systemImage: "trash") }
-                .disabled(model.pageCount < 2)
+            Button(role: .destructive) {
+                if model.info.imported == true || model.written(i) { doomed = i } else { model.deletePage(i) }
+            } label: { Label("Delete", systemImage: "trash") }
+            .disabled(model.pageCount < 2)
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13, weight: .bold)).frame(width: 26, height: 26)
                 .background(.regularMaterial, in: Circle()).padding(4)
@@ -332,6 +477,6 @@ struct PageThumb: View {
             if let image { Image(uiImage: image).resizable().scaledToFit() } else { Color.white.aspectRatio(0.7, contentMode: .fit) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 6))
-        .task(id: "\(index)-\(model.pageCount)-\(model.pageIndex == index)") { image = model.thumbnail(index, width: 280) }
+        .task(id: "\(model.thumbnailKey(index))-\(model.pageIndex == index)") { image = model.thumbnail(index, width: 280) }
     }
 }

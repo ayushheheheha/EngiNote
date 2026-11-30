@@ -30,11 +30,11 @@ struct LibraryView: View {
         let isFolder: Bool
     }
 
-    private var currentFolder: String? { selection == "all" || selection == "recordings" ? nil : selection }
+    private var currentFolder: String? { ["all", "recordings", "bin"].contains(selection ?? "all") ? nil : selection }
 
     private var shown: [NotebookInfo] {
-        store.notebooks
-            .filter { selection == "all" || selection == nil || $0.folderID == selection }
+        (selection == "bin" ? store.binned : store.kept)
+            .filter { selection == "all" || selection == "bin" || selection == nil || $0.folderID == selection }
             .filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
             .filter { kind == "all" || ($0.imported == true) == (kind == "import") }
             .sorted { sort == "name" ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending : $0.updatedAt > $1.updatedAt }
@@ -57,22 +57,13 @@ struct LibraryView: View {
                 if let info = store.create(name: name, paper: paper, pages: pages, folder: currentFolder) { work.show(info) }
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf, .json, .html, .data], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { Task { for u in urls { await handle(u) } } }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf, .json, UTType(filenameExtension: "enginote") ?? .data], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { Task { for u in urls { await handle(u, open: urls.count == 1) } } }
         }
         .onOpenURL { url in Task { await handle(url) } }
         .task {
             // the simulator check starts the app with -selftest: open a fresh notebook, to prove the editor stands up
-            if CommandLine.arguments.contains("-selftest-html"), store.notebooks.isEmpty {
-                var body = "<h1>Signals and Systems</h1>"
-                for i in 1...60 { body += "<p>Lecture line \(i): the quick brown fox jumps over the lazy dog, again and again.</p>" }
-                let html = "<html><body style='font-family:sans-serif;margin:40px'>" + body + "</body></html>"
-                if let doc = await HTMLRenderer.document(html: html, base: nil) {
-                    var paper = Paper()
-                    paper.template = "plain"
-                    if let info = store.add(id: nil, name: "HTML test", paper: paper, folderID: nil, updatedAt: Date(), document: doc, drawings: [], imported: true) { work.show(info) }
-                }
-            } else if CommandLine.arguments.contains("-selftest"), store.notebooks.isEmpty {
+            if CommandLine.arguments.contains("-selftest"), store.notebooks.isEmpty {
                 if let info = store.create(name: "Self test", paper: Paper(), pages: 2, folder: nil) { work.show(info) }
             }
         }
@@ -94,7 +85,7 @@ struct LibraryView: View {
                 if !name.isEmpty { selection = store.addFolder(name: name).id }
             }
         }
-        .confirmationDialog("Delete this notebook?", isPresented: Binding(get: { deleteNotebook != nil }, set: { if !$0 { deleteNotebook = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("Delete this notebook for good?", isPresented: Binding(get: { deleteNotebook != nil }, set: { if !$0 { deleteNotebook = nil } }), titleVisibility: .visible) {
             Button("Delete \(deleteNotebook?.name ?? "")", role: .destructive) { if let n = deleteNotebook { work.close(n.id); store.delete(n.id) } }
         } message: { Text("This cannot be undone.") }
         .confirmationDialog("Delete this folder?", isPresented: Binding(get: { deleteFolder != nil }, set: { if !$0 { deleteFolder = nil } }), titleVisibility: .visible) {
@@ -129,6 +120,8 @@ struct LibraryView: View {
         List(selection: $selection) {
             Label("All notebooks", systemImage: "books.vertical").tag("all" as String?)
             Label("Recordings", systemImage: "video").tag("recordings" as String?)
+            Label("Recently Deleted", systemImage: "trash").tag("bin" as String?)
+                .badge(store.binned.count)
             Section("Folders") {
                 ForEach(store.folders) { f in
                     Label(f.name, systemImage: "folder")
@@ -162,19 +155,22 @@ struct LibraryView: View {
     // MARK: notebooks
 
     private var detail: some View {
-        let title = selection == "all" || selection == nil ? "All notebooks" : (store.folders.first { $0.id == selection }?.name ?? "Folder")
+        let title = selection == "bin" ? "Recently Deleted" : selection == "all" || selection == nil ? "All notebooks" : (store.folders.first { $0.id == selection }?.name ?? "Folder")
         return Group {
             if selection == "recordings" {
                 RecordingsView()
             } else if shown.isEmpty && !query.isEmpty {
                 ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try another name."))
+            } else if shown.isEmpty && selection == "bin" {
+                ContentUnavailableView("Nothing here", systemImage: "trash", description: Text("A notebook you delete waits here for \(Int(Store.keepDays)) days."))
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 28, alignment: .top)], spacing: 32) {
-                        createTile
-                        ForEach(shown) { info in card(info) }
+                        if selection != "bin" { createTile }
+                        ForEach(shown) { info in card(info).transition(.scale(scale: 0.85).combined(with: .opacity)) }
                     }
                     .padding(28)
+                    .animation(.spring(duration: 0.4, bounce: 0.15), value: shown.map(\.id))
                 }
             }
         }
@@ -198,7 +194,7 @@ struct LibraryView: View {
                 }
                 Menu {
                     Button { showNew = true } label: { Label("New notebook", systemImage: "square.and.pencil") }
-                    Button { importing = true } label: { Label("Import PDF, web page or backup", systemImage: "square.and.arrow.down") }
+                    Button { importing = true } label: { Label("Import PDF or backup", systemImage: "square.and.arrow.down") }
                 } label: { Image(systemName: "plus") }
             }
         }
@@ -230,50 +226,51 @@ struct LibraryView: View {
             Text(info.updatedAt, style: .date).font(.caption).foregroundStyle(.secondary)
         }
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10))
-        .onTapGesture { work.show(info) }
+        .onTapGesture {
+            if info.deleted == nil { work.show(info) } else { message = "This notebook is in Recently Deleted. Press and hold it to restore it." }
+        }
         .accessibilityAddTraits(.isButton)
         .draggable(info.id)
         .contextMenu {
-            Button { work.show(info) } label: { Label("Open", systemImage: "book") }
-            Button { renameText = info.name; renameTarget = Rename(id: info.id, isFolder: false) } label: { Label("Rename", systemImage: "pencil") }
-            Button { store.duplicate(info.id) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
-            Menu {
-                Button("No folder") { store.move(info.id, to: nil) }
-                ForEach(store.folders) { f in Button(f.name) { store.move(info.id, to: f.id) } }
-            } label: { Label("Move to", systemImage: "folder") }
-            Button(role: .destructive) { deleteNotebook = info } label: { Label("Delete", systemImage: "trash") }
+            if info.deleted == nil {
+                Button { work.show(info) } label: { Label("Open", systemImage: "book") }
+                Button { renameText = info.name; renameTarget = Rename(id: info.id, isFolder: false) } label: { Label("Rename", systemImage: "pencil") }
+                Button { store.duplicate(info.id) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+                Menu {
+                    Button("No folder") { store.move(info.id, to: nil) }
+                    ForEach(store.folders) { f in Button(f.name) { store.move(info.id, to: f.id) } }
+                } label: { Label("Move to", systemImage: "folder") }
+                Button(role: .destructive) { work.close(info.id); store.trash(info.id) } label: { Label("Delete", systemImage: "trash") }
+            } else {
+                Button { store.recover(info.id) } label: { Label("Restore", systemImage: "arrow.uturn.backward") }
+                Button(role: .destructive) { deleteNotebook = info } label: { Label("Delete for good", systemImage: "trash") }
+            }
         }
     }
 
     // MARK: importing
 
-    private func handle(_ url: URL) async {
-        if url.pathExtension.lowercased() == "enginote" {
+    private func handle(_ url: URL, open: Bool = true) async {
+        let kind = url.pathExtension.lowercased()
+        if kind == "enginote" {
             busy = "Restoring…"
             await Task.yield()
             message = store.restore(from: url)
             busy = nil
             return
         }
-        if url.pathExtension.lowercased() == "pdf" {
-            if let info = store.importPDF(at: url, folder: currentFolder) { work.show(info) } else { message = "That PDF could not be opened." }
+        if kind == "pdf" {
+            busy = "Importing…"
+            await Task.yield()
+            let info = store.importPDF(at: url, folder: currentFolder)
+            busy = nil
+            if let info { if open { work.show(info) } } else {
+                message = "\(url.lastPathComponent) could not be opened. It may be damaged, or locked with a password."
+            }
             return
         }
-        if ["html", "htm"].contains(url.pathExtension.lowercased()) {
-            busy = "Converting the page…"
-            defer { busy = nil }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                  let doc = await HTMLRenderer.document(html: html, base: url.deletingLastPathComponent()) else {
-                message = "That page could not be opened."
-                return
-            }
-            var paper = Paper()
-            paper.template = "plain"
-            if let info = store.add(id: nil, name: url.deletingPathExtension().lastPathComponent, paper: paper,
-                                    folderID: currentFolder, updatedAt: Date(), document: doc, drawings: [], imported: true) { work.show(info) }
+        guard kind == "json" else {
+            message = "Only PDF files and EngiNote backups can be opened."
             return
         }
         busy = "Reading the backup…"

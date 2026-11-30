@@ -1,4 +1,4 @@
-# EngiNote Native: the truly native iPad app (SwiftUI, PencilKit, PDFKit). No web view.
+# EngiNote Native: the truly native iPad app for PDFs and paper notebooks (SwiftUI, PencilKit, PDFKit).
 # Built on a cloud Mac by .github/workflows/native.yml. Installs beside the web-based EngiNote
 # (a different bundle id), so the old app stays on the iPad as a fallback.
 
@@ -35,7 +35,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.engikode.enginote.native
         PRODUCT_NAME: EngiNoteNative
-        MARKETING_VERSION: "2.0"
+        MARKETING_VERSION: "3.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "2,1"
         SWIFT_VERSION: "5.0"
@@ -70,10 +70,6 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [com.adobe.pdf]
-          - CFBundleTypeName: Web page
-            CFBundleTypeRole: Viewer
-            LSHandlerRank: Alternate
-            LSItemContentTypes: [public.html]
           - CFBundleTypeName: EngiNote backup
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate

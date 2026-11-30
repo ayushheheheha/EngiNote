@@ -72,24 +72,54 @@ final class ToolTouch: UIGestureRecognizer {
 }
 
 /// Watches the pen without ever taking a touch: when it lands, where it goes, when it lifts. That is what the
-/// hold at the end of a stroke (shapes), "page follows pen" and Studio's pen path are worked out from.
+/// hold at the end of a stroke (shapes), the pen's shadow, "page follows pen" and Studio's pen path are worked
+/// out from. It follows one touch, the first of those it is allowed (the Pencil; a finger too when fingers draw).
 final class PenWatch: UIGestureRecognizer {
     var down: ((UITouch) -> Void)?
     var move: ((UITouch) -> Void)?
     var up: (() -> Void)?
+    private weak var tip: UITouch?
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { touches.first.map { down?($0) } }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { touches.first.map { move?($0) } }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { up?(); state = .failed }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { up?(); state = .failed }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard tip == nil, let t = touches.first else { return }
+        tip = t
+        down?(t)
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let t = tip, touches.contains(t) { move?(t) }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finish(touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finish(touches) }
+    private func finish(_ touches: Set<UITouch>) {
+        guard let t = tip, touches.contains(t) else { return }
+        tip = nil
+        up?()
+        state = .failed
+    }
+    override func reset() { tip = nil }
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
+/// The page's canvas keeps no undo history of its own: the notebook keeps one (EditorModel), in which a
+/// stroke, and what became of it (a shape, a glow), is one step.
+final class PageCanvas: PKCanvasView {
+    override var undoManager: UndoManager? { nil }
+}
+
+/// What the lasso copied: ink and items, to be pasted on any page of any notebook.
+struct Clipping {
+    var strokes: [PKStroke]
+    var items: [Item]
+    var k: CGFloat        // the page it came from: points for each page unit
+    var folder: URL
+    static var held: Clipping?
 }
 
 /// What lies over one page: the text boxes and pictures, the PencilKit canvas, and the marks of the
 /// tools (the laser's light, the lasso's line and box).
 final class PageOverlay: UIView, UITextViewDelegate {
-    let canvas = PKCanvasView()
+    let canvas = PageCanvas()
     let page: PDFPage
     unowned let model: EditorModel
     private let itemLayer = UIView()
@@ -109,12 +139,17 @@ final class PageOverlay: UIView, UITextViewDelegate {
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false   // fingers scroll and zoom the page, not the canvas
-        for v in [itemLayer, canvas, fx] {
+        // The page is white (or its own colour) whatever the app's theme: without this PencilKit recolours ink in dark mode.
+        canvas.overrideUserInterfaceStyle = .light
+        for v in [itemLayer, fx] {
             v.frame = bounds
             v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            addSubview(v)
         }
-        for l in [lassoLine, boxLine, handle] { fx.layer.addSublayer(l) }
+        for v in [itemLayer, canvas, fx] { addSubview(v) }
+        for l in [lassoLine, boxLine, handle, shapeLine] { fx.layer.addSublayer(l) }
+        shapeLine.fillColor = nil
+        shapeLine.lineCap = .round
+        shapeLine.lineJoin = .round
         lassoLine.fillColor = nil
         lassoLine.strokeColor = UIColor.systemBlue.cgColor
         lassoLine.lineDashPattern = [6, 4]
@@ -133,9 +168,51 @@ final class PageOverlay: UIView, UITextViewDelegate {
         super.layoutSubviews()
         if bounds.width != laidOut {   // the letters and the pen's width follow the page's size
             laidOut = bounds.width
+            sharpen()
             renderItems()
             configure()
         }
+    }
+
+    /// The ink is drawn `s` times finer than the page's points, so that it stays sharp when the page is zoomed
+    /// into: the canvas is that much bigger, zoomed that much, and shrunk back. Its drawing stays in page points.
+    private func sharpen() {
+        let w = bounds.width, h = bounds.height
+        guard w > 1, h > 1 else { return }
+        let s = SelfTest.has("-nosharp") ? 1 : max(1, min(3, 2600 / max(w, h)))
+        canvas.transform = .identity
+        canvas.bounds = CGRect(x: 0, y: 0, width: w * s, height: h * s)
+        canvas.center = CGPoint(x: w / 2, y: h / 2)
+        canvas.minimumZoomScale = min(s, canvas.minimumZoomScale)
+        canvas.maximumZoomScale = s
+        canvas.minimumZoomScale = s
+        canvas.zoomScale = s
+        canvas.contentSize = CGSize(width: w * s, height: h * s)
+        canvas.contentOffset = .zero
+        canvas.transform = CGAffineTransform(scaleX: 1 / s, y: 1 / s)
+    }
+
+    /// In use: it must not be let go of when it scrolls out of sight.
+    var busy: Bool { hasSelection || typing != nil }
+
+    // MARK: the shape a stroke held still is going to become
+
+    private let shapeLine = CAShapeLayer()
+
+    func preview(_ points: [CGPoint]?, color: UIColor = .systemBlue, width: CGFloat = 3) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let points, let first = points.first else {
+            shapeLine.path = nil
+            return
+        }
+        let path = UIBezierPath()
+        path.move(to: first)
+        points.dropFirst().forEach { path.addLine(to: $0) }
+        shapeLine.strokeColor = color.cgColor
+        shapeLine.lineWidth = max(width, 1.5 * k)
+        shapeLine.path = path.cgPath
     }
 
     /// Set up for the tool in use: who takes the pen's touches, and what PencilKit draws with.
@@ -151,7 +228,7 @@ final class PageOverlay: UIView, UITextViewDelegate {
             } else { own = true }
         case .eraser:
             let size = CGFloat(d.double(forKey: "eraserSize")) * k * 2
-            canvas.tool = d.bool(forKey: "eraserPixels") ? PKEraserTool(.bitmap, width: max(size, 2)) : PKEraserTool(.vector)
+            canvas.tool = d.bool(forKey: "eraserPixels") ? PKEraserTool(.fixedWidthBitmap, width: max(size, 2)) : PKEraserTool(.vector)
             ink = true
         case .hand: break
         case .text, .lasso: own = true
@@ -333,13 +410,13 @@ final class PageOverlay: UIView, UITextViewDelegate {
                 } else { pick(at: p) }
             } else if let b = base {
                 apply(transform(to: p))
-                model.registerRestore(self, drawing: b.drawing, items: b.items)
+                model.moved(self, from: b.drawing, items: b.items)
                 base = nil
             }
         default:
             lassoLine.path = nil
             if drag != .draw, let b = base {
-                model.quietly { canvas.drawing = b.drawing }
+                model.show(b.drawing, on: self)
                 items = b.items
                 selBox = b.box
                 drawBox()
@@ -360,7 +437,7 @@ final class PageOverlay: UIView, UITextViewDelegate {
         guard let b = base else { return }
         var strokes = b.drawing.strokes
         for i in selStrokes where i < strokes.count { strokes[i].transform = strokes[i].transform.concatenating(t) }
-        model.quietly { canvas.drawing = PKDrawing(strokes: strokes) }
+        model.show(PKDrawing(strokes: strokes), on: self)
         items = b.items.map { it in
             guard selItems.contains(it.id) else { return it }
             let r = CGRect(x: it.x * k, y: it.y * k, width: it.w * k, height: it.h * k).applying(t)
@@ -454,5 +531,57 @@ final class PageOverlay: UIView, UITextViewDelegate {
         let next = items.filter { !selItems.contains($0.id) }
         clearSelection()
         model.change(self, drawing: PKDrawing(strokes: strokes), items: next)
+    }
+
+    // MARK: copy, paste, duplicate
+
+    private var chosen: (strokes: [PKStroke], items: [Item]) {
+        let all = canvas.drawing.strokes
+        return (selStrokes.filter { $0 < all.count }.map { all[$0] }, items.filter { selItems.contains($0.id) })
+    }
+
+    func copySelection() {
+        guard hasSelection else { return }
+        let c = chosen
+        Clipping.held = Clipping(strokes: c.strokes, items: c.items, k: k, folder: model.folder)
+    }
+
+    func duplicateSelection() {
+        guard hasSelection else { return }
+        let c = chosen
+        let box = selBox
+        place(Clipping(strokes: c.strokes, items: c.items, k: k, folder: model.folder), middle: CGPoint(x: box.midX + 24 * k, y: box.midY + 24 * k))
+    }
+
+    /// Put a clipping on this page with its middle at `middle`, one undo step, and choose it.
+    func place(_ clip: Clipping, middle: CGPoint) {
+        let s = k / max(clip.k, 0.001)
+        var box = CGRect.null
+        for stroke in clip.strokes { box = box.union(stroke.renderBounds) }
+        for it in clip.items { box = box.union(CGRect(x: it.x * clip.k, y: it.y * clip.k, width: it.w * clip.k, height: it.h * clip.k)) }
+        guard !box.isNull else { return }
+        let move = CGAffineTransform(translationX: -box.midX, y: -box.midY)
+            .concatenating(CGAffineTransform(scaleX: s, y: s)).concatenating(CGAffineTransform(translationX: middle.x, y: middle.y))
+        var strokes = canvas.drawing.strokes
+        let first = strokes.count
+        for var stroke in clip.strokes {
+            stroke.transform = stroke.transform.concatenating(move)
+            strokes.append(stroke)
+        }
+        let added = clip.items.map { it -> Item in
+            var n = it
+            n.id = UUID().uuidString
+            let r = CGRect(x: it.x * clip.k, y: it.y * clip.k, width: it.w * clip.k, height: it.h * clip.k).applying(move)
+            n.x = r.minX / k; n.y = r.minY / k; n.w = r.width / k; n.h = r.height / k
+            if n.kind == "image", clip.folder != model.folder {   // its file comes along
+                try? FileManager.default.copyItem(at: clip.folder.appendingPathComponent(n.file), to: model.folder.appendingPathComponent(n.file))
+            }
+            return n
+        }
+        clearSelection()
+        model.change(self, drawing: PKDrawing(strokes: strokes), items: items + added)
+        selStrokes = Array(first..<strokes.count)
+        selItems = added.map(\.id)
+        settle()
     }
 }

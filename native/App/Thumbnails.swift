@@ -18,20 +18,25 @@ enum ThumbRender {
 
     static func render(_ pdfURL: URL, _ inkURL: URL) -> UIImage? {
         guard let doc = PDFDocument(url: pdfURL), let page = doc.page(at: 0) else { return nil }
-        let box = page.bounds(for: .mediaBox)
+        let box = page.shownSize
         guard box.width > 0 else { return nil }
         let size = CGSize(width: 360, height: 360 * box.height / box.width)
-        let base = page.thumbnail(of: size, for: .mediaBox)
+        let base = page.thumbnail(of: size, for: .cropBox)
         var ink: UIImage?
         if let d = try? Data(contentsOf: inkURL),
            let all = try? PropertyListDecoder().decode([Data].self, from: d),
            let first = all.first, !first.isEmpty,
            let drawing = try? PKDrawing(data: first) {
-            ink = drawing.image(from: CGRect(origin: .zero, size: box.size), scale: size.width / box.width)
+            // as it is on paper, whatever the app's theme
+            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                ink = drawing.image(from: CGRect(origin: .zero, size: page.inkSize), scale: 2 * size.width / box.width)
+            }
         }
-        return UIGraphicsImageRenderer(size: size).image { _ in
+        return UIGraphicsImageRenderer(size: size).image { ctx in
             base.draw(in: CGRect(origin: .zero, size: size))
-            ink?.draw(in: CGRect(origin: .zero, size: size))
+            ctx.cgContext.scaleBy(x: size.width / box.width, y: size.width / box.width)
+            ctx.cgContext.concatenate(page.inkTransform)
+            ink?.draw(in: CGRect(origin: .zero, size: page.inkSize))
         }
     }
 }
