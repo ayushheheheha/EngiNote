@@ -1,13 +1,14 @@
 """Shows this computer's screen on the iPad, inside EngiNote, so the iPad's screen recording picks it up.
 
-Run it (start-mirror.bat), then tap the monitor button in EngiNote and type the address printed below, once.
-The iPad and this computer must be on the same Wi-Fi (or the iPad on this computer's hotspot / a phone hotspot).
+Run it (start-mirror.bat), then tap the monitor button in EngiNote: the iPad finds this computer by itself (Bonjour).
+The iPad and this computer must be on the same Wi-Fi (or both on a phone hotspot).
 Only the address with the secret in it works, and the screen is only captured while the iPad is watching.
 """
 import ctypes, io, os, secrets, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mss
+from zeroconf import ServiceInfo, Zeroconf
 from PIL import Image, ImageDraw
 
 PORT = 8765
@@ -96,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             with cond:
                 viewers += 1
                 cond.notify_all()
+            print(f"{time.strftime('%H:%M:%S')}  {self.client_address[0]} is watching your screen")
             last = 0
             try:
                 while True:
@@ -116,6 +118,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def announce():
+    """Tell the network this screen is available, so the iPad can find it without typing. The secret rides along."""
+    info = ServiceInfo(
+        "_enginote-mirror._tcp.local.", "EngiNote PC._enginote-mirror._tcp.local.",
+        addresses=[socket.inet_aton(ip) for ip in addresses()], port=PORT, properties={"t": TOKEN},
+    )
+    zc = Zeroconf()
+    zc.register_service(info)
+    return zc
+
+
 def addresses():
     found = set()
     for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -127,9 +140,12 @@ if __name__ == "__main__":
     if sys.platform == "win32":
         ctypes.windll.user32.SetProcessDPIAware()  # real pixels, and the mouse where it really is
     threading.Thread(target=capture, daemon=True).start()
-    print("\nYour screen is ready for EngiNote. On the iPad, tap the monitor button and type:\n")
+    announce()
+    print("\nYour screen is ready. On the iPad, open EngiNote and tap the monitor button: it finds this computer by itself.")
+    print("(Windows may ask to let Python through the firewall: allow it on private networks.)")
+    print("Anyone on the same Wi-Fi can find it while this window is open. Close the window to stop sharing.")
+    print("If the iPad cannot find it, type one of these in the iPad's address bar:")
     for ip in addresses():
         print(f"    http://{ip}:{PORT}/{TOKEN}")
-    print("\n(Several lines: use the one that looks like 192.168.x.x or 10.x.x.x. Windows may ask to let Python through the firewall: allow it on private networks.)")
-    print("Close this window to stop sharing.\n")
+    print()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

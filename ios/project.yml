@@ -60,6 +60,7 @@ targets:
         # The in-app browser's PC screen view (BrowserPane, mirror/): a plain http page from a computer on the same
         # network, which iPadOS asks permission for the first time.
         NSLocalNetworkUsageDescription: EngiNote shows your computer's screen over the note when you open PC screen.
+        NSBonjourServices: [_enginote-mirror._tcp] # how the iPad finds the computer's screen
         NSAppTransportSecurity:
           NSAllowsArbitraryLoadsInWebContent: true
           NSAllowsLocalNetworking: true
