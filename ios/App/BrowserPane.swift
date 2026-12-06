@@ -1,6 +1,5 @@
 import UIKit
 import WebKit
-import Network
 
 /// The in-app browser: a web view of its own, with a slim bar (back, forward, reload, home, address), that the
 /// page lays over the note's window (the 'browser' message, browser.js). It is the app's own view above the web
@@ -9,10 +8,6 @@ import Network
 ///
 /// The page decides where it goes and whether it is there at all; this only draws it and browses. It is made the
 /// first time it is asked for and then kept, so closing it and opening it again finds the site where it was left.
-///
-/// A second one, made with `mirror: true`, is the "PC screen" view: the same pane, but its home is the address of the
-/// computer's screen (mirror/mirror.py sends it as a web page). Opening it looks for the computer on the network
-/// (Bonjour, `_enginote-mirror._tcp`) and shows its screen; an address typed in the bar is kept as a fallback.
 ///
 /// None of this can be run off the device: it was written against the documentation and is only proven on the iPad.
 final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextFieldDelegate {
@@ -25,15 +20,6 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
     weak var presenter: UIViewController?
 
     private(set) var isOpen = false
-
-    private let mirror: Bool
-    private static let mirrorKey = "mirrorAddress"
-    /// Where the house button and the first opening go; nil for the PC screen until its address has been typed.
-    private var homeURL: URL? { mirror ? UserDefaults.standard.url(forKey: Self.mirrorKey) : Self.home }
-
-    private var finder: NWBrowser?
-    private var probe: NWConnection?
-    private var giveUp: Timer?
 
     private static let barHeight: CGFloat = 52
 
@@ -51,15 +37,14 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
     private var watching: [NSKeyValueObservation] = []
     private var started = false
 
-    init(mirror: Bool) {
-        self.mirror = mirror
+    override init(frame: CGRect) {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         // Some sites (Google's sign-in, say) turn away a web view that does not call itself Safari.
         configuration.applicationNameForUserAgent = "Version/17.5 Safari/605.1.15"
         web = WKWebView(frame: .zero, configuration: configuration)
-        super.init(frame: .zero)
+        super.init(frame: frame)
         backgroundColor = .systemBackground
         clipsToBounds = true
         isHidden = true
@@ -158,11 +143,9 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
     /// over it just now (a menu, the recording countdown), so it steps aside, without a fade, and comes back as it was.
     func open(at rect: CGRect, held: Bool) {
         frame = rect
-        if mirror {
-            if !isOpen { findPC() }
-        } else if !started {
+        if !started {
             started = true
-            goHome()
+            web.load(URLRequest(url: Self.home))
         }
         if held {
             endEditing(true)
@@ -182,10 +165,6 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
         guard isOpen || !isHidden else { return }
         isOpen = false
         endEditing(true)
-        if mirror { // stop watching, so the computer stops capturing
-            stopFinding()
-            web.loadHTMLString("", baseURL: nil)
-        }
         UIView.animate(withDuration: 0.15, animations: { self.alpha = 0 }) { done in
             if !self.isOpen { self.isHidden = true }
         }
@@ -205,86 +184,7 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
 
     @objc private func goBack() { web.goBack() }
     @objc private func goForward() { web.goForward() }
-    @objc private func goHome() {
-        if mirror { return findPC() }
-        if let url = homeURL { web.load(URLRequest(url: url)) }
-    }
-
-    // MARK: Finding the computer
-
-    private func page(_ body: String) {
-        web.loadHTMLString("""
-            <meta name=viewport content="width=device-width,initial-scale=1">
-            <body style="font:22px -apple-system;background:#111;color:#eee;padding:48px;line-height:1.6">\(body)
-            """, baseURL: nil)
-    }
-
-    /// Look for the computer, and show its screen as soon as it answers; after a few seconds, the last address that
-    /// worked, or else what to do.
-    private func findPC() {
-        stopFinding()
-        page("<h2>PC screen</h2><p>Looking for your computer…</p>")
-        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_enginote-mirror._tcp", domain: nil), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self, self.probe == nil else { return }
-            for result in results {
-                if case let .bonjour(record) = result.metadata, let token = record["t"] {
-                    self.resolve(result.endpoint, token: token)
-                    break
-                }
-            }
-        }
-        browser.start(queue: .main)
-        finder = browser
-        giveUp = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
-            guard let self = self, self.finder != nil else { return }
-            self.stopFinding()
-            if let url = self.homeURL { self.web.load(URLRequest(url: url)) } else { self.explain() }
-        }
-    }
-
-    /// The computer's address (IPv4) behind a Bonjour name, found by connecting to it once.
-    private func resolve(_ endpoint: NWEndpoint, token: String) {
-        let parameters = NWParameters.tcp
-        (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
-        let connection = NWConnection(to: endpoint, using: parameters)
-        probe = connection
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
-            guard let self = self, let connection = connection else { return }
-            switch state {
-            case .ready:
-                if case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint {
-                    let name = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)"
-                    self.stopFinding()
-                    if let url = URL(string: "http://\(name):\(port.rawValue)/\(token)") { self.web.load(URLRequest(url: url)) }
-                }
-                connection.cancel()
-            case .failed:
-                connection.cancel()
-                self.probe = nil // the next answer tries again
-            default: break
-            }
-        }
-        connection.start(queue: .main)
-    }
-
-    private func stopFinding() {
-        giveUp?.invalidate()
-        finder?.cancel()
-        probe?.cancel()
-        finder = nil
-        probe = nil
-    }
-
-    /// What the PC screen shows when it found nothing and has no address of the last time.
-    private func explain() {
-        page("""
-            <h2>Could not find your computer</h2>
-            <p>On the computer, double-click <b>start-mirror.bat</b> (in the <b>mirror</b> folder of EngiNote), and keep the iPad on the same Wi-Fi. Then tap the house button above.</p>
-            <p>Still nothing? The Wi-Fi may not let devices see each other (campus Wi-Fi often does not): use a phone hotspot for both, or type the address the computer prints in the bar above.</p>
-            """)
-    }
-
+    @objc private func goHome() { web.load(URLRequest(url: Self.home)) }
     @objc private func closeTapped() { onClose?() }
     @objc private func reloadOrStop() {
         if web.isLoading { web.stopLoading() } else { web.reload() }
@@ -342,11 +242,6 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if action.targetFrame == nil { webView.load(action.request) }
         return nil
-    }
-
-    // The PC's address is kept once a page has come from it, so the next opening goes straight there.
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if mirror, let url = webView.url, url.scheme == "http" { UserDefaults.standard.set(url, forKey: Self.mirrorKey) }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }

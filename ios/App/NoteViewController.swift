@@ -32,7 +32,7 @@ final class NoteViewController: UIViewController, WKUIDelegate, WKScriptMessageH
     private let camera = CameraBubble()
     private let exporter = Exporter()
     private var browser: BrowserPane? // made the first time the page asks for it
-    private var mirror: BrowserPane?  // the same for the PC screen view
+    private var mirror: MirrorPane?   // the same for the PC screen (MirrorPane.swift)
 
     // A note-taking surface: no status bar, the home bar stays out of the way, and a swipe from
     // the bottom edge needs a second swipe, so writing near the edge does not leave the app.
@@ -764,7 +764,8 @@ final class NoteViewController: UIViewController, WKUIDelegate, WKScriptMessageH
     /// the browser would hide.
     private func browse(_ body: [String: Any]) {
         if let text = body["toast"] as? String {
-            for pane in [browser, mirror] where pane?.isOpen == true { pane?.say(text) }
+            if browser?.isOpen == true { browser?.say(text) }
+            if mirror?.isOpen == true { mirror?.say(text) }
             return
         }
         guard body["on"] as? Bool == true,
@@ -774,20 +775,33 @@ final class NoteViewController: UIViewController, WKUIDelegate, WKScriptMessageH
             mirror?.close()
             return
         }
-        let wantsMirror = body["mode"] as? String == "mirror"
-        if wantsMirror ? mirror == nil : browser == nil {
-            let pane = BrowserPane(mirror: wantsMirror)
+        let rect = CGRect(x: x, y: y, width: w, height: h), held = body["held"] as? Bool ?? false
+        if body["mode"] as? String == "mirror" { // the PC screen takes the browser's place, and the other way round
+            browser?.close()
+            if mirror == nil {
+                let pane = MirrorPane()
+                pane.onClose = { [weak self] in
+                    self?.mirror?.close()
+                    self?.send("browser", ["on": false])
+                }
+                view.insertSubview(pane, belowSubview: camera)
+                mirror = pane
+            }
+            mirror?.open(at: rect, held: held)
+            return
+        }
+        mirror?.close()
+        if browser == nil {
+            let pane = BrowserPane()
             pane.presenter = self
             pane.onClose = { [weak self] in
                 self?.browser?.close()
-                self?.mirror?.close()
                 self?.send("browser", ["on": false])
             }
             view.insertSubview(pane, belowSubview: camera) // the camera bubble stays on top of it
-            if wantsMirror { mirror = pane } else { browser = pane }
+            browser = pane
         }
-        (wantsMirror ? browser : mirror)?.close() // one view at a time
-        (wantsMirror ? mirror : browser)?.open(at: CGRect(x: x, y: y, width: w, height: h), held: body["held"] as? Bool ?? false)
+        browser?.open(at: rect, held: held)
     }
 
     // MARK: Exporting a note as a PDF
