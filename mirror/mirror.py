@@ -1,10 +1,12 @@
 """Shows this computer's screen on the iPad, inside EngiNote, through the USB cable (no Wi-Fi), so the iPad's screen
 recording picks it up.
 
-Leave this window open with the iPad plugged in. In EngiNote tap the monitor button: the picture starts at once,
-and stops when you close that view. Needs iTunes (Apple's driver) on this computer, as AltStore does.
+It starts by itself when you sign in to Windows (a shortcut in the Startup folder, run without a window), so there is
+nothing to open: plug the iPad in and tap the monitor button in EngiNote, and the picture starts at once and stops
+when you close that view. Needs iTunes (Apple's driver) on this computer, as AltStore does.
+Run without a window, what it says goes to mirror.log beside this file.
 """
-import ctypes, plistlib, queue, socket, struct, sys, threading, time
+import ctypes, os, plistlib, queue, socket, struct, sys, threading, time
 
 import cv2
 import dxcam
@@ -131,6 +133,8 @@ def stream(sock, cam):
 
 
 if __name__ == "__main__":
+    if sys.stdout is None:  # started without a window (pythonw): keep what it says in a file
+        sys.stdout = sys.stderr = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mirror.log"), "w", buffering=1)
     if sys.platform == "win32":
         ctypes.windll.user32.SetProcessDPIAware()  # real pixels, and the mouse where it really is
     print("\nPlug the iPad in with the cable, open EngiNote and tap the monitor button.")
@@ -140,7 +144,6 @@ if __name__ == "__main__":
         one_copy.bind(("127.0.0.1", PORT + 1))
     except OSError:
         sys.exit("Already running in another window: close this one.")
-    cam = dxcam.create(output_color="BGRA")  # the main screen, read from the graphics card
     told = ""
     while True:
         sock, why = connect_to_ipad()
@@ -152,5 +155,9 @@ if __name__ == "__main__":
             continue
         told = ""
         print(time.strftime("%H:%M:%S"), "iPad is watching")
-        stream(sock, cam)
+        cam = dxcam.create(output_color="BGRA")  # the main screen, read from the graphics card; held only while watched
+        try:
+            stream(sock, cam)
+        finally:
+            cam.release()
         print(time.strftime("%H:%M:%S"), "iPad stopped watching")
