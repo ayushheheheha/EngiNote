@@ -124,6 +124,11 @@ if __name__ == "__main__":
         ctypes.windll.user32.SetProcessDPIAware()  # real pixels, and the mouse where it really is
     print("\nPlug the iPad in with the cable, open EngiNote and tap the monitor button.")
     print("Close this window to stop sharing.\n")
+    one_copy = socket.socket()  # held while running: a second window would take the iPad's picture from the first, back and forth
+    try:
+        one_copy.bind(("127.0.0.1", PORT + 1))
+    except OSError:
+        sys.exit("Already running in another window: close this one.")
     cam = dxcam.create(output_color="BGRA")  # the main screen, read from the graphics card
     while True:
         sock = connect_to_ipad()
