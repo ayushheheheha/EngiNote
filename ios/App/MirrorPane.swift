@@ -28,6 +28,9 @@ final class MirrorPane: UIView {
     private var listener: NWListener?
     private var link: NWConnection?
     private var pending = Data()
+    private let decoder = DispatchQueue(label: "mirror.decode", qos: .userInteractive)
+    private var decoding = false
+    private var queued: Data? // the newest picture that came while one was being decoded
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -158,6 +161,7 @@ final class MirrorPane: UIView {
         listener = nil
         link = nil
         pending = Data()
+        queued = nil
     }
 
     private func accept(_ connection: NWConnection) {
@@ -205,6 +209,28 @@ final class MirrorPane: UIView {
             newest = pending.subdata(in: pending.startIndex + 4 ..< pending.startIndex + 4 + size)
             pending.removeSubrange(pending.startIndex ..< pending.startIndex + 4 + size)
         }
-        if let newest = newest, let image = UIImage(data: newest) { picture.image = image }
+        if let newest = newest { show(newest) }
+    }
+
+    /// Decode off the main thread (the note's pen is drawn there); a picture that comes while one is being decoded waits,
+    /// and is replaced by a newer one, so the view never falls behind.
+    private func show(_ data: Data) {
+        if decoding {
+            queued = data
+            return
+        }
+        decoding = true
+        decoder.async { [weak self] in
+            let image = UIImage(data: data)?.preparingForDisplay()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let image = image, self.isOpen { self.picture.image = image }
+                self.decoding = false
+                if let next = self.queued {
+                    self.queued = nil
+                    self.show(next)
+                }
+            }
+        }
     }
 }
