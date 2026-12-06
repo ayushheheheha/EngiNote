@@ -245,10 +245,8 @@ final class BrowserPane: UIView, WKNavigationDelegate, WKUIDelegate, UITextField
 
     /// The computer's address (IPv4) behind a Bonjour name, found by connecting to it once.
     private func resolve(_ endpoint: NWEndpoint, token: String) {
-        let ip = NWProtocolIP.Options()
-        ip.version = .v4
         let parameters = NWParameters.tcp
-        parameters.defaultProtocolStack.internetProtocol = ip
+        (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
         let connection = NWConnection(to: endpoint, using: parameters)
         probe = connection
         connection.stateUpdateHandler = { [weak self, weak connection] state in
