@@ -33,24 +33,35 @@ def mux(sock, message):
 
 
 def connect_to_ipad():
-    """A socket straight to EngiNote's port on the iPad, or None (not plugged in, or the view is not open)."""
+    """(socket, "") once connected to EngiNote on the iPad; else (None, why): "driver" (Apple's USB service is not
+    there), "cable" (no iPad on the cable) or "app" (the iPad is there but its PC screen view is not open)."""
     try:
         sock = socket.create_connection(MUXD, timeout=3)
         devices = mux(sock, {"MessageType": "ListDevices", "ClientVersionString": "enginote", "ProgName": "enginote"})["DeviceList"]
         sock.close()
-        usb = [d for d in devices if d["Properties"].get("ConnectionType") == "USB"]
-        if not usb:
-            return None
+    except OSError:
+        return None, "driver"
+    usb = [d for d in devices if d["Properties"].get("ConnectionType") == "USB"]
+    if not usb:
+        return None, "cable"
+    try:
         sock = socket.create_connection(MUXD, timeout=3)
         answer = mux(sock, {"MessageType": "Connect", "ClientVersionString": "enginote", "ProgName": "enginote",
                             "DeviceID": usb[0]["DeviceID"], "PortNumber": socket.htons(PORT)})
-        if answer.get("Number") != 0:  # 3: nothing is listening yet
-            sock.close()
-            return None
-        sock.settimeout(None)
-        return sock
     except OSError:
-        return None
+        return None, "cable"
+    if answer.get("Number") != 0:  # 3: nothing is listening yet
+        sock.close()
+        return None, "app"
+    sock.settimeout(None)
+    return sock, ""
+
+
+WAITING = {
+    "driver": "Apple's USB driver is missing or not running. Install iTunes (it comes with AltStore's setup), then run this again.",
+    "cable": "Waiting for the iPad: plug it in with the cable and unlock it.",
+    "app": "iPad found. Now open EngiNote on it, open a note and tap the monitor button.",
+}
 
 
 class Point(ctypes.Structure):
@@ -130,11 +141,16 @@ if __name__ == "__main__":
     except OSError:
         sys.exit("Already running in another window: close this one.")
     cam = dxcam.create(output_color="BGRA")  # the main screen, read from the graphics card
+    told = ""
     while True:
-        sock = connect_to_ipad()
+        sock, why = connect_to_ipad()
         if not sock:
+            if why != told:  # said once each time it changes, not every second
+                print(time.strftime("%H:%M:%S"), WAITING[why])
+                told = why
             time.sleep(1)  # the capture only runs while the iPad is watching
             continue
+        told = ""
         print(time.strftime("%H:%M:%S"), "iPad is watching")
         stream(sock, cam)
         print(time.strftime("%H:%M:%S"), "iPad stopped watching")
