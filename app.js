@@ -1359,7 +1359,7 @@ createCalc({ panel: $('calc'), button: $('calc-btn'), host: $('editor') });
 const shellBrowser = window.webkit?.messageHandlers?.browser;
 if (shellBrowser) {
   browser = createBrowser({
-    button: $('browser-btn'), shell: shellBrowser, scroller, editor: $('editor'), tools: $('toolbar'),
+    buttons: { browser: $('browser-btn'), mirror: $('mirror-btn') }, shell: shellBrowser, scroller, editor: $('editor'), tools: $('toolbar'),
     bars: [$('toolbar'), $('note-tabs'), $('tools-toggle'), $('rec-bar')],
     holds: [$('precheck'), $('rec-count')],
   });

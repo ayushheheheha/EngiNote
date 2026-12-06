@@ -6,14 +6,16 @@
 // the tabs above it, the recording bar below it. Of what the page shows over the note, a menu or the recording
 // countdown would be hidden behind it: while one is up the app steps the browser aside (`held`). The page's
 // messages (a recording failed) are shown by the app over the foot of the browser (`say`).
+// The same pane serves a second button, "PC screen" (mode 'mirror'): the app then shows the computer's screen, which the
+// helper in mirror/ sends, in a view of its own, so the iPad's screen recording has it too.
 
 const GAP = 6;    // px kept between the browser and the bars it stays clear of
 const BELOW = 120; // px from the window's top within which a bar counts as being above it
 
-/** `button`: opens and closes it. `shell`: the app's 'browser' message handler. `scroller`: the note's window.
+/** `buttons`: `{ browser, mirror }`, each opens its view, and closes it when pressed again. `shell`: the app's 'browser' message handler. `scroller`: the note's window.
  *  `bars`: what must stay visible above or below the browser. `holds`: elements whose being shown puts the browser aside. */
-export function createBrowser({ button, shell, scroller, bars, holds, editor, tools }) {
-  let on = false, sent = '', queued = 0;
+export function createBrowser({ buttons, shell, scroller, bars, holds, editor, tools }) {
+  let on = false, mode = 'browser', sent = '', queued = 0;
   const body = document.body;
 
   /** The rectangle the browser fills, in page pixels; null while there is no room. */
@@ -38,7 +40,7 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
     if (!body.classList.contains('editing')) return close(); // the library is showing: the browser is not part of it
     const at = rect();
     if (!at) return close();
-    const news = { on: true, ...at, held: held() };
+    const news = { on: true, mode, ...at, held: held() };
     const text = JSON.stringify(news);
     if (text === sent) return;
     sent = text;
@@ -49,10 +51,14 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
   const watch = new MutationObserver(later);
   const size = new ResizeObserver(later);
 
-  function open() {
-    on = true;
+  const mark = () => { for (const [m, b] of Object.entries(buttons)) b.setAttribute('aria-pressed', on && mode === m); };
+
+  function open(m) {
+    mode = m;
     sent = '';
-    button.setAttribute('aria-pressed', true);
+    if (on) { mark(); return sync(); } // the other view was open: this one takes its place
+    on = true;
+    mark();
     watch.observe(body, { subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-expanded'] });
     for (const el of [scroller, ...bars]) size.observe(el);
     addEventListener('resize', later);
@@ -64,7 +70,7 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
     if (!on) return;
     on = false;
     sent = '';
-    button.setAttribute('aria-pressed', false);
+    mark();
     watch.disconnect();
     size.disconnect();
     removeEventListener('resize', later);
@@ -72,7 +78,7 @@ export function createBrowser({ button, shell, scroller, bars, holds, editor, to
     shell.postMessage({ on: false });
   }
 
-  button.addEventListener('click', () => (on ? close() : open()));
+  for (const [m, b] of Object.entries(buttons)) b.addEventListener('click', () => (on && mode === m ? close() : open(m)));
   // Picking up a pen, the lasso, the calculator or a picture means going back to the note.
   tools.addEventListener('click', e => { if (on && e.target.closest('#pens, [data-tool], #calc-btn, #image-btn')) close(); }, true);
   // The app's own "Note" button on the browser's bar.
